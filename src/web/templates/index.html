@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Interactive Booking Agent · LangGraph + Gemini</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div>
+          <h1>Interactive Booking &amp; Utility Agent</h1>
+          <p>Intent Disambiguation, Tap-Tap Flight Search &amp; Live Weather · LangGraph + Gemini</p>
+        </div>
+      </div>
+      <button id="resetBtn" class="btn-secondary" type="button">New Conversation</button>
+    </header>
+
+    <main class="layout">
+      <section class="chat-panel" aria-label="Chat conversation">
+        <div id="messages" class="messages">
+          <div class="message agent">
+            <div class="bubble">
+              <p>Hi! I can help you book a <strong>hotel room</strong>, <strong>clinical appointment</strong>, <strong>meeting room</strong>, or <strong>flight</strong>—or check the <strong>live weather</strong>.</p>
+              <p class="hint">Try saying <em>"hi"</em>, <em>"Book me a room"</em>, or tap <em>"Book a flight"</em> for interactive flight search.</p>
+            </div>
+          </div>
+        </div>
+
+        <div id="starterPrompts" class="starter-prompts">
+          <button type="button" class="chip starter-chip" data-text="Book me a room">Book me a room</button>
+          <button type="button" class="chip starter-chip" data-text="Book a flight from Delhi to Mumbai">Book a flight</button>
+          <button type="button" class="chip starter-chip" data-text="What is the weather in Mumbai?">Weather in Mumbai</button>
+          <button type="button" class="chip starter-chip" data-text="I need to see a cardiologist tomorrow">Doctor appointment</button>
+          <button type="button" class="chip starter-chip" data-text="Reserve a meeting room for 6 people tomorrow at 2pm for 60 minutes">Meeting room</button>
+        </div>
+
+        <div id="quickReplies" class="quick-replies hidden"></div>
+
+        <form id="chatForm" class="chat-input-bar">
+          <input
+            id="messageInput"
+            type="text"
+            placeholder="Describe what you'd like to book or check..."
+            autocomplete="off"
+            required
+          />
+          <button id="sendBtn" type="submit" class="btn-primary">Send</button>
+        </form>
+      </section>
+
+      <aside class="inspector-panel" aria-label="Agent state inspector">
+        <h2>LangGraph State</h2>
+
+        <div class="state-card">
+          <div class="state-row">
+            <span class="label">Thread ID</span>
+            <code id="threadIdDisplay">new</code>
+          </div>
+          <div class="state-row">
+            <span class="label">Status</span>
+            <span id="statusBadge" class="badge badge-neutral">ready</span>
+          </div>
+          <div class="state-row">
+            <span class="label">Detected Intent</span>
+            <span id="intentBadge" class="badge badge-intent">None</span>
+          </div>
+        </div>
+
+        <div class="state-card">
+          <h3>Collected Slots</h3>
+          <dl id="slotsList" class="slots-list">
+            <p class="empty-note">No slots collected yet.</p>
+          </dl>
+        </div>
+
+        <div class="state-card">
+          <h3>Missing Required Slots</h3>
+          <div id="missingSlots" class="missing-chips">
+            <p class="empty-note">None</p>
+          </div>
+        </div>
+
+        <div class="state-card">
+          <h3>Tools Executed</h3>
+          <div id="toolsUsed" class="missing-chips">
+            <p class="empty-note">None yet</p>
+          </div>
+        </div>
+
+        <div id="bookingResultCard" class="state-card result-card hidden">
+          <h3>Confirmed Result</h3>
+          <p id="confirmationId" class="conf-id"></p>
+          <p id="confirmationSummary" class="conf-summary"></p>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,447 @@
+const messagesEl = document.getElementById("messages");
+const chatForm = document.getElementById("chatForm");
+const messageInput = document.getElementById("messageInput");
+const sendBtn = document.getElementById("sendBtn");
+const resetBtn = document.getElementById("resetBtn");
+const starterPromptsEl = document.getElementById("starterPrompts");
+const quickRepliesEl = document.getElementById("quickReplies");
+
+const threadIdDisplay = document.getElementById("threadIdDisplay");
+const statusBadge = document.getElementById("statusBadge");
+const intentBadge = document.getElementById("intentBadge");
+const slotsList = document.getElementById("slotsList");
+const missingSlotsEl = document.getElementById("missingSlots");
+const toolsUsedEl = document.getElementById("toolsUsed");
+const bookingResultCard = document.getElementById("bookingResultCard");
+const confirmationIdEl = document.getElementById("confirmationId");
+const confirmationSummaryEl = document.getElementById("confirmationSummary");
+
+let currentThreadId = null;
+
+function renderFormattedText(container, text) {
+  const parts = String(text).split(/(\*\*[\s\S]+?\*\*)/g);
+  parts.forEach((part) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      const strong = document.createElement("strong");
+      strong.textContent = part.slice(2, -2);
+      container.appendChild(strong);
+    } else if (part) {
+      container.appendChild(document.createTextNode(part));
+    }
+  });
+}
+
+function appendMessage(role, text) {
+  const wrapper = document.createElement("div");
+  wrapper.className = `message ${role}`;
+
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  renderFormattedText(bubble, text);
+
+  wrapper.appendChild(bubble);
+  messagesEl.appendChild(wrapper);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  return wrapper;
+}
+
+function renderTapControls(wrapper, tapControls, intent) {
+  if (!tapControls || tapControls.length === 0) return;
+
+  const card = document.createElement("div");
+  card.className = "tap-card";
+  const selections = {};
+
+  tapControls.forEach((ctrl) => {
+    const group = document.createElement("div");
+    group.className = "tap-group";
+
+    const label = document.createElement("div");
+    label.className = "tap-group-label";
+    label.textContent = ctrl.label;
+    group.appendChild(label);
+
+    const chipsRow = document.createElement("div");
+    chipsRow.className = "tap-chips";
+
+    const chipButtons = [];
+    ctrl.options.forEach((opt) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tap-chip";
+      btn.textContent = opt.label;
+      btn.addEventListener("click", () => {
+        if (tapControls.length === 1 && ctrl.input_type === "chips") {
+          card.remove();
+          sendMessage(`${ctrl.label}: ${opt.value}`);
+          return;
+        }
+        chipButtons.forEach((b) => b.classList.remove("selected"));
+        btn.classList.add("selected");
+        selections[ctrl.field] = opt.value;
+      });
+      chipButtons.push(btn);
+      chipsRow.appendChild(btn);
+    });
+
+    if (ctrl.input_type === "date") {
+      const dateInput = document.createElement("input");
+      dateInput.type = "date";
+      dateInput.className = "tap-date-input";
+      if (ctrl.min_date) dateInput.min = ctrl.min_date;
+      dateInput.addEventListener("change", () => {
+        chipButtons.forEach((b) => b.classList.remove("selected"));
+        if (dateInput.value) {
+          selections[ctrl.field] = dateInput.value;
+        }
+      });
+      chipsRow.appendChild(dateInput);
+    }
+
+    group.appendChild(chipsRow);
+    card.appendChild(group);
+  });
+
+  if (tapControls.length > 1 || tapControls[0].input_type === "date") {
+    const submitRow = document.createElement("div");
+    submitRow.className = "tap-submit-row";
+    const applyBtn = document.createElement("button");
+    applyBtn.type = "button";
+    applyBtn.className = "btn-primary";
+    applyBtn.textContent = intent === "hotel_booking" ? "Search Hotels" : "Search Flights";
+    applyBtn.addEventListener("click", () => {
+      const parts = tapControls
+        .filter((ctrl) => selections[ctrl.field])
+        .map((ctrl) => `${ctrl.label}: ${selections[ctrl.field]}`);
+      if (parts.length === 0) return;
+      card.remove();
+      sendMessage(parts.join(", "));
+    });
+    submitRow.appendChild(applyBtn);
+    card.appendChild(submitRow);
+  }
+
+  wrapper.appendChild(card);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function renderWebSources(wrapper, webSources) {
+  if (!webSources || webSources.length === 0) return;
+  const srcBox = document.createElement("div");
+  srcBox.className = "web-sources";
+  const heading = document.createElement("strong");
+  heading.textContent = "Web Search References:";
+  srcBox.appendChild(heading);
+
+  webSources.forEach((src) => {
+    if (src.url && (src.url.startsWith("https://") || src.url.startsWith("http://"))) {
+      const link = document.createElement("a");
+      link.href = src.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = src.title || src.url;
+      srcBox.appendChild(link);
+    }
+  });
+  if (srcBox.children.length > 1) {
+    wrapper.appendChild(srcBox);
+  }
+}
+
+function renderHotelCards(wrapper, hotels, webSources) {
+  if (!hotels || hotels.length === 0) return;
+
+  const list = document.createElement("div");
+  list.className = "flight-list";
+
+  hotels.forEach((hotel) => {
+    const card = document.createElement("div");
+    card.className = "flight-card";
+
+    const header = document.createElement("div");
+    header.className = "flight-header";
+
+    const title = document.createElement("span");
+    title.className = "flight-title";
+    title.textContent = `${hotel.name} · ★ ${hotel.rating}`;
+
+    const price = document.createElement("span");
+    price.className = "flight-price";
+    price.textContent = hotel.price_display;
+
+    header.appendChild(title);
+    header.appendChild(price);
+
+    const meta = document.createElement("div");
+    meta.className = "flight-meta";
+
+    const info = document.createElement("span");
+    const amenities = (hotel.amenities || []).slice(0, 3).join(" · ");
+    info.textContent = `${hotel.area} · ${amenities}`;
+
+    const tag = document.createElement("span");
+    tag.className = "flight-tag";
+    tag.textContent = hotel.tag;
+
+    meta.appendChild(info);
+    meta.appendChild(tag);
+
+    const actions = document.createElement("div");
+    actions.className = "hotel-actions";
+
+    if (hotel.url && (hotel.url.startsWith("https://") || hotel.url.startsWith("http://"))) {
+      const link = document.createElement("a");
+      link.href = hotel.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.className = "hotel-link";
+      link.textContent = "View Hotel ↗";
+      actions.appendChild(link);
+    }
+
+    const selectBtn = document.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "btn-primary";
+    selectBtn.textContent = "Select Hotel";
+    selectBtn.addEventListener("click", () => {
+      list.remove();
+      sendMessage(hotel.hotel_id);
+    });
+    actions.appendChild(selectBtn);
+
+    card.appendChild(header);
+    card.appendChild(meta);
+    card.appendChild(actions);
+    list.appendChild(card);
+  });
+
+  wrapper.appendChild(list);
+  renderWebSources(wrapper, webSources);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function renderFlightCards(wrapper, flights, webSources) {
+  if (!flights || flights.length === 0) return;
+
+  const list = document.createElement("div");
+  list.className = "flight-list";
+
+  flights.forEach((flight) => {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "flight-card";
+
+    const header = document.createElement("div");
+    header.className = "flight-header";
+
+    const title = document.createElement("span");
+    title.className = "flight-title";
+    title.textContent = `${flight.airline} · ${flight.flight_id}`;
+
+    const price = document.createElement("span");
+    price.className = "flight-price";
+    price.textContent = flight.price_display;
+
+    header.appendChild(title);
+    header.appendChild(price);
+
+    const meta = document.createElement("div");
+    meta.className = "flight-meta";
+
+    const timing = document.createElement("span");
+    timing.textContent = `${flight.departure_time} → ${flight.arrival_time} · ${flight.duration_display} · ${flight.stops}`;
+
+    const tag = document.createElement("span");
+    tag.className = "flight-tag";
+    tag.textContent = flight.tag;
+
+    meta.appendChild(timing);
+    meta.appendChild(tag);
+
+    card.appendChild(header);
+    card.appendChild(meta);
+
+    card.addEventListener("click", () => {
+      list.remove();
+      sendMessage(flight.flight_id);
+    });
+
+    list.appendChild(card);
+  });
+
+  wrapper.appendChild(list);
+  renderWebSources(wrapper, webSources);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function renderQuickReplies(options) {
+  quickRepliesEl.innerHTML = "";
+  if (!options || options.length === 0) {
+    quickRepliesEl.classList.add("hidden");
+    return;
+  }
+  options.forEach((opt) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip";
+    btn.textContent = opt.label;
+    btn.addEventListener("click", () => sendMessage(opt.value || opt.label));
+    quickRepliesEl.appendChild(btn);
+  });
+  quickRepliesEl.classList.remove("hidden");
+}
+
+function updateInspector(data) {
+  threadIdDisplay.textContent = data.thread_id || "new";
+
+  const status = data.booking_status || "collecting";
+  statusBadge.textContent = status;
+  statusBadge.className = "badge " + (
+    status === "completed" ? "badge-success" :
+    status === "awaiting_confirmation" || status === "selecting_flight" || status === "selecting_hotel" ? "badge-warning" :
+    status === "cancelled" ? "badge-danger" :
+    "badge-neutral"
+  );
+
+  intentBadge.textContent = data.intent_display || data.intent || "None";
+
+  slotsList.innerHTML = "";
+  const entries = Object.entries(data.slots || {});
+  if (entries.length === 0) {
+    const note = document.createElement("p");
+    note.className = "empty-note";
+    note.textContent = "No slots collected yet.";
+    slotsList.appendChild(note);
+  } else {
+    entries.forEach(([key, value]) => {
+      const row = document.createElement("div");
+      row.className = "slot-item";
+      const kSpan = document.createElement("span");
+      kSpan.className = "slot-key";
+      kSpan.textContent = key.replace(/_/g, " ");
+      const vSpan = document.createElement("span");
+      vSpan.className = "slot-val";
+      vSpan.textContent = String(value);
+      row.appendChild(kSpan);
+      row.appendChild(vSpan);
+      slotsList.appendChild(row);
+    });
+  }
+
+  missingSlotsEl.innerHTML = "";
+  const missing = data.missing_slots || [];
+  if (missing.length === 0) {
+    const note = document.createElement("p");
+    note.className = "empty-note";
+    note.textContent = "None";
+    missingSlotsEl.appendChild(note);
+  } else {
+    missing.forEach((field) => {
+      const chip = document.createElement("span");
+      chip.className = "missing-chip";
+      chip.textContent = field.replace(/_/g, " ");
+      missingSlotsEl.appendChild(chip);
+    });
+  }
+
+  toolsUsedEl.innerHTML = "";
+  const tools = data.tools_used || [];
+  if (tools.length === 0) {
+    const note = document.createElement("p");
+    note.className = "empty-note";
+    note.textContent = "None yet";
+    toolsUsedEl.appendChild(note);
+  } else {
+    tools.forEach((toolName) => {
+      const chip = document.createElement("span");
+      chip.className = "tool-chip";
+      chip.textContent = toolName;
+      toolsUsedEl.appendChild(chip);
+    });
+  }
+
+  if (data.booking_result && (data.booking_result.confirmation_id || data.booking_result.summary)) {
+    confirmationIdEl.textContent = data.booking_result.confirmation_id || "Live Tool Result";
+    confirmationSummaryEl.textContent = data.booking_result.summary || "";
+    bookingResultCard.classList.remove("hidden");
+  } else {
+    bookingResultCard.classList.add("hidden");
+  }
+}
+
+async function sendMessage(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+
+  starterPromptsEl.classList.add("hidden");
+  renderQuickReplies([]);
+  appendMessage("user", trimmed);
+  messageInput.value = "";
+  sendBtn.disabled = true;
+
+  const loadingBubble = appendMessage("agent", "Thinking...");
+
+  try {
+    const resp = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        thread_id: currentThreadId,
+        message: trimmed,
+      }),
+    });
+    const data = await resp.json();
+    loadingBubble.remove();
+
+    if (!resp.ok) {
+      appendMessage("agent error", data.error || "Request failed.");
+      return;
+    }
+
+    currentThreadId = data.thread_id;
+    const msgWrapper = appendMessage("agent", data.reply);
+    renderTapControls(msgWrapper, data.tap_controls || [], data.intent);
+    renderFlightCards(msgWrapper, data.flights || [], data.web_sources || []);
+    renderHotelCards(msgWrapper, data.hotels || [], data.web_sources || []);
+    renderQuickReplies(data.options || []);
+    updateInspector(data);
+  } catch (err) {
+    loadingBubble.remove();
+    appendMessage("agent error", `Network error: ${err.message}`);
+  } finally {
+    sendBtn.disabled = false;
+    messageInput.focus();
+  }
+}
+
+chatForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  sendMessage(messageInput.value);
+});
+
+document.querySelectorAll(".starter-chip").forEach((btn) => {
+  btn.addEventListener("click", () => sendMessage(btn.dataset.text || btn.textContent));
+});
+
+resetBtn.addEventListener("click", async () => {
+  const resp = await fetch("/api/reset", { method: "POST" });
+  const data = await resp.json();
+  currentThreadId = data.thread_id;
+
+  messagesEl.innerHTML = "";
+  appendMessage(
+    "agent",
+    "Started a fresh conversation. Say hi, check the weather, or tell me what you'd like to book."
+  );
+  starterPromptsEl.classList.remove("hidden");
+  renderQuickReplies([]);
+  updateInspector({
+    thread_id: currentThreadId,
+    booking_status: "ready",
+    intent: null,
+    slots: {},
+    missing_slots: [],
+    tools_used: [],
+    booking_result: null,
+  });
+});
