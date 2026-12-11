@@ -27,6 +27,8 @@ def _build_tap_controls(intent: str, missing_fields: list[str]) -> list[dict[str
     next_day = (today + timedelta(days=2)).isoformat()
     weekend_offset = (5 - today.weekday()) % 7 or 7
     weekend = (today + timedelta(days=weekend_offset)).isoformat()
+    if weekend == tomorrow:
+        weekend = (today + timedelta(days=weekend_offset + 1)).isoformat()
     next_week = (today + timedelta(days=7)).isoformat()
 
     common_specs: dict[str, dict[str, Any]] = {

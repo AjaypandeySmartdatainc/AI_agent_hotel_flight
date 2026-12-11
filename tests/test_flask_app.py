@@ -219,26 +219,13 @@ def test_flask_flight_tap_tap_flow(monkeypatch) -> None:
     )
     d2 = t2.get_json()
     assert t2.status_code == 200
-    assert d2["interrupt_type"] == "flight_selection"
+    assert d2["interrupt_type"] is None
+    assert d2["booking_status"] == "completed"
+    assert d2["booking_result"]["status"] == "links_ready"
     assert len(d2["flights"]) == 3
     assert d2["flights"][0]["tag"] == "Most Popular"
-
-    t3 = client.post(
-        "/api/chat",
-        json={"thread_id": d1["thread_id"], "message": "AI-806"},
-    )
-    d3 = t3.get_json()
-    assert t3.status_code == 200
-    assert d3["interrupt_type"] == "confirmation"
-
-    t4 = client.post(
-        "/api/chat",
-        json={"thread_id": d1["thread_id"], "message": "confirm"},
-    )
-    d4 = t4.get_json()
-    assert t4.status_code == 200
-    assert d4["booking_status"] == "completed"
-    assert d4["booking_result"]["confirmation_id"].startswith("FLT-")
+    assert d2["flights"][0]["url"].startswith("https://www.google.com/travel/flights")
+    assert d2["tools_used"] == ["search_flights_tool"]
 
 
 def test_flask_reset_endpoint_returns_fresh_thread() -> None:

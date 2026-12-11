@@ -485,27 +485,18 @@ def test_flight_booking_tap_controls_search_and_selection(monkeypatch) -> None:
     tap_fields = [c["field"] for c in intr1["tap_controls"]]
     assert tap_fields == ["departure_date", "cabin_class", "preference", "passengers"]
 
-    graph.invoke(
+    res = graph.invoke(
         Command(
             resume="Departure Date: 2026-12-20, Flight Class: Economy, Flight Priority: Cheapest, Passengers: 2"
         ),
         cfg,
     )
-    intr2 = _pending_interrupt(graph, cfg)
-    assert intr2["type"] == "flight_selection"
-    assert len(intr2["flights"]) == 3
-    assert intr2["flights"][0]["tag"] == "Cheapest"
-    assert intr2["web_sources"][0]["url"] == "https://example.com/flights"
-
-    graph.invoke(Command(resume="6E-204"), cfg)
-    intr3 = _pending_interrupt(graph, cfg)
-    assert intr3["type"] == "confirmation"
-    assert "6E-204" in intr3["slots"]["selected_flight"]
-
-    res = graph.invoke(Command(resume="confirm"), cfg)
     assert res["booking_status"] == "completed"
-    assert res["booking_result"]["confirmation_id"].startswith("FLT-")
-    assert res["tools_used"] == ["search_flights_tool", "book_flight_tool"]
+    assert res["booking_result"]["status"] == "links_ready"
+    assert len(res["flight_options"]) == 3
+    assert res["flight_options"][0]["tag"] == "Cheapest"
+    assert res["flight_options"][0]["url"] == "https://example.com/flights"
+    assert res["tools_used"] == ["search_flights_tool"]
 
 
 def test_weather_tool_flow(monkeypatch) -> None:

@@ -227,9 +227,15 @@ function renderFlightCards(wrapper, flights, webSources) {
   list.className = "flight-list";
 
   flights.forEach((flight) => {
-    const card = document.createElement("button");
-    card.type = "button";
+    const hasSafeUrl =
+      flight.url && (flight.url.startsWith("https://") || flight.url.startsWith("http://"));
+    const card = document.createElement(hasSafeUrl ? "a" : "div");
     card.className = "flight-card";
+    if (hasSafeUrl) {
+      card.href = flight.url;
+      card.target = "_blank";
+      card.rel = "noopener noreferrer";
+    }
 
     const header = document.createElement("div");
     header.className = "flight-header";
@@ -253,18 +259,13 @@ function renderFlightCards(wrapper, flights, webSources) {
 
     const tag = document.createElement("span");
     tag.className = "flight-tag";
-    tag.textContent = flight.tag;
+    tag.textContent = `${flight.tag} · Book on ${flight.source_name || "Site"} ↗`;
 
     meta.appendChild(timing);
     meta.appendChild(tag);
 
     card.appendChild(header);
     card.appendChild(meta);
-
-    card.addEventListener("click", () => {
-      list.remove();
-      sendMessage(flight.flight_id);
-    });
 
     list.appendChild(card);
   });

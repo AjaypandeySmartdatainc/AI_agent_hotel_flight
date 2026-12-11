@@ -116,6 +116,8 @@ def create_app(
             reply_text = state_values.get("final_response") or "Done."
             interrupt_type = None
             options = []
+            flights = state_values.get("flight_options") or []
+            web_sources = (state_values.get("availability_info") or {}).get("web_sources") or []
 
         intent = state_values.get("intent")
         spec = DOMAIN_REGISTRY.get(intent) if intent else None

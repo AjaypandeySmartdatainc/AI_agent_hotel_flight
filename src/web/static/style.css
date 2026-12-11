@@ -235,6 +235,7 @@ body {
   padding: 11px 14px;
   cursor: pointer;
   text-align: left;
+  text-decoration: none;
   color: var(--text);
   display: flex;
   flex-direction: column;
