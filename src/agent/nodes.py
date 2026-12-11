@@ -20,7 +20,11 @@ FLIGHT_TAP_FIELDS = ("departure_date", "cabin_class", "preference", "passengers"
 HOTEL_TAP_FIELDS = ("check_in_date", "check_out_date", "guests", "preference")
 
 
-def _build_tap_controls(intent: str, missing_fields: list[str]) -> list[dict[str, Any]]:
+def _build_tap_controls(
+    intent: str,
+    missing_fields: list[str],
+    current_slots: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Build interactive tap-tap selector specs for missing flight or hotel fields."""
     today = date.today()
     tomorrow = (today + timedelta(days=1)).isoformat()
@@ -30,6 +34,28 @@ def _build_tap_controls(intent: str, missing_fields: list[str]) -> list[dict[str
     if weekend == tomorrow:
         weekend = (today + timedelta(days=weekend_offset + 1)).isoformat()
     next_week = (today + timedelta(days=7)).isoformat()
+
+    check_in_raw = str((current_slots or {}).get("check_in_date") or "").strip()
+    try:
+        parsed_ci = date.fromisoformat(check_in_raw) if check_in_raw else None
+    except ValueError:
+        parsed_ci = None
+
+    if parsed_ci is not None:
+        co_min = (parsed_ci + timedelta(days=1)).isoformat()
+        co_2 = (parsed_ci + timedelta(days=2)).isoformat()
+        co_3 = (parsed_ci + timedelta(days=3)).isoformat()
+        co_options = [
+            {"label": f"1 Night ({co_min})", "value": co_min},
+            {"label": f"2 Nights ({co_2})", "value": co_2},
+            {"label": f"3 Nights ({co_3})", "value": co_3},
+        ]
+    else:
+        co_min = tomorrow
+        co_options = [
+            {"label": f"Next Day ({next_day})", "value": next_day},
+            {"label": f"Next Week ({next_week})", "value": next_week},
+        ]
 
     common_specs: dict[str, dict[str, Any]] = {
         "departure_date": {
@@ -79,11 +105,8 @@ def _build_tap_controls(intent: str, missing_fields: list[str]) -> list[dict[str
             "field": "check_out_date",
             "label": "Check-out Date",
             "input_type": "date",
-            "min_date": tomorrow,
-            "options": [
-                {"label": f"Next Day ({next_day})", "value": next_day},
-                {"label": f"Next Week ({next_week})", "value": next_week},
-            ],
+            "min_date": co_min,
+            "options": co_options,
         },
         "guests": {
             "field": "guests",
@@ -281,18 +304,32 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
             if req not in slots:
                 missing.append(req)
 
-        if not missing:
-            try:
-                validated = spec.schema.model_validate(slots)
+        try:
+            validated = spec.schema.model_validate(slots)
+            if not missing:
                 slots = validated.model_dump()
-            except ValidationError as exc:
-                for err in exc.errors():
-                    loc = err.get("loc", ())
-                    bad_field = str(loc[0]) if loc else spec.required_fields[-1]
-                    errors[bad_field] = err.get("msg", "Invalid value")
-                    slots.pop(bad_field, None)
+        except ValidationError as exc:
+            for err in exc.errors():
+                loc = err.get("loc", ())
+                bad_field = str(loc[0]) if loc else spec.required_fields[-1]
+                if err.get("type") == "missing":
                     if bad_field not in missing:
                         missing.append(bad_field)
+                    continue
+                errors[bad_field] = err.get("msg", "Invalid value")
+                slots.pop(bad_field, None)
+                if bad_field not in missing:
+                    missing.append(bad_field)
+
+        if errors:
+            missing_set = set(missing)
+            ordered_req = list(spec.required_fields)
+            missing = (
+                [f for f in ordered_req if f in errors]
+                + [f for f in missing if f in errors and f not in ordered_req]
+                + [f for f in ordered_req if f in missing_set and f not in errors]
+                + [f for f in missing if f not in errors and f not in ordered_req]
+            )
 
         return {
             "slots": slots,
@@ -307,14 +344,15 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
         errors = state.get("slot_errors") or {}
 
         tap_controls: list[dict[str, Any]] = []
+        current_slots = dict(state.get("slots") or {})
         if intent == "flight_booking" and "origin" not in missing and "destination" not in missing:
             tap_missing = [f for f in missing if f in FLIGHT_TAP_FIELDS]
             batch = tap_missing or missing[:2]
-            tap_controls = _build_tap_controls(intent, batch)
+            tap_controls = _build_tap_controls(intent, batch, current_slots)
         elif intent == "hotel_booking" and "location" not in missing:
             tap_missing = [f for f in missing if f in HOTEL_TAP_FIELDS]
             batch = tap_missing or missing[:2]
-            tap_controls = _build_tap_controls(intent, batch)
+            tap_controls = _build_tap_controls(intent, batch, current_slots)
         else:
             batch = missing[:2]
 
@@ -390,11 +428,15 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
         flights = state.get("flight_options") or []
         slots = dict(state.get("slots") or {})
         availability = state.get("availability_info") or {}
+        origin_label = availability.get("origin") or slots.get("origin")
+        dest_label = availability.get("destination") or slots.get("destination")
+        airport_note = availability.get("airport_note")
+        note_prefix = f"{airport_note}\n" if airport_note else ""
         summary = (
-            f"Found **{len(flights)} {slots.get('cabin_class', 'Economy')}** flights from "
-            f"**{slots.get('origin')}** to **{slots.get('destination')}** on "
+            f"{note_prefix}Prepared **{len(flights)} {slots.get('cabin_class', 'Economy')}** flight options from "
+            f"**{origin_label}** to **{dest_label}** on "
             f"**{slots.get('departure_date')}** (sorted by **{slots.get('preference', 'Cheapest')}**). "
-            "Click any flight card or provider link below to continue booking on their site."
+            "Fares shown are estimates—click any flight card below to view live availability and book on that provider's site."
         )
         return {
             "booking_status": "completed",
@@ -449,19 +491,55 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
 
         reply = interrupt(payload)
         reply_str = str(reply).strip()
-        chosen_label = reply_str
-        for opt in options:
-            if (
-                opt[id_key].lower() in reply_str.lower()
-                or opt["label"].lower() == reply_str.lower()
-            ):
-                chosen_label = opt["label"]
-                break
+        lower_reply = reply_str.lower()
 
-        slots[slot_key] = chosen_label
+        matched: dict[str, Any] | None = None
+        for opt in options:
+            if opt[id_key].lower() in lower_reply or opt["label"].lower() == lower_reply:
+                matched = opt
+                break
+            opt_name = (opt.get("name") or opt.get("airline") or "").lower()
+            if opt_name and opt_name in lower_reply:
+                matched = opt
+                break
+        if matched is None and lower_reply.isdigit():
+            idx = int(lower_reply) - 1
+            if 0 <= idx < len(options):
+                matched = options[idx]
+        if matched is None:
+            for opt in options:
+                tag = (opt.get("tag") or "").lower()
+                if tag and tag in lower_reply:
+                    matched = opt
+                    break
+
+        if matched is not None:
+            slots[slot_key] = matched["label"]
+            return {
+                "slots": slots,
+                "booking_status": status,
+                "messages": [
+                    AIMessage(content=question),
+                    HumanMessage(content=reply_str),
+                ],
+            }
+
+        if lower_reply in {"cancel", "stop", "never mind", "nevermind", "abort", "quit", "no", "no thanks"}:
+            return {
+                "booking_status": "cancelled",
+                "messages": [
+                    AIMessage(content=question),
+                    HumanMessage(content=reply_str),
+                ],
+            }
+
+        slots.pop(slot_key, None)
         return {
             "slots": slots,
-            "booking_status": status,
+            "booking_status": "collecting",
+            "availability_info": None,
+            "flight_options": [],
+            "hotel_options": [],
             "messages": [
                 AIMessage(content=question),
                 HumanMessage(content=reply_str),
@@ -629,6 +707,16 @@ def route_after_availability(state: AgentState) -> str:
     if intent == "hotel_booking" and state.get("hotel_options") and not slots.get("selected_hotel"):
         return "select_option"
     return "confirm_booking"
+
+
+def route_after_selection(state: AgentState) -> str:
+    """Route after option selection: proceed to confirmation, cancel, or re-analyze."""
+    status = state.get("booking_status")
+    if status == "cancelled":
+        return "cancel_booking"
+    if status in {"selecting_hotel", "selecting_flight"}:
+        return "confirm_booking"
+    return "understand_intent"
 
 
 def route_after_confirm(state: AgentState) -> str:

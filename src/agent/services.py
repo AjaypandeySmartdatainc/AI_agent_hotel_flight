@@ -1,9 +1,11 @@
 """Domain booking execution handlers, live weather lookup, and web flight search."""
 
+import re
 from collections.abc import Callable
+from datetime import date
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 from uuid import uuid4
 
 import httpx
@@ -13,6 +15,7 @@ from agent.schemas import (
     FlightBookingSlots,
     HotelBookingSlots,
     MeetingRoomSlots,
+    resolve_airport_location,
 )
 
 WMO_WEATHER_CODES: dict[int, str] = {
@@ -36,6 +39,42 @@ WMO_WEATHER_CODES: dict[int, str] = {
     82: "Violent rain showers",
     95: "Thunderstorm",
 }
+
+
+def _matches_location_terms(haystack: str, terms: set[str]) -> bool:
+    """Return True if any city name or standalone 3-letter IATA code matches haystack."""
+    for term in terms:
+        if not term:
+            continue
+        if len(term) <= 3:
+            if re.search(rf"\b{re.escape(term)}\b", haystack):
+                return True
+        elif term in haystack:
+            return True
+    return False
+
+
+def _is_relevant_flight_source(
+    source: dict[str, str],
+    origin_terms: set[str],
+    dest_terms: set[str],
+) -> bool:
+    """Ensure a web search result actually references both origin and destination."""
+    haystack = " ".join(
+        [source.get("title", ""), source.get("snippet", ""), source.get("url", "")]
+    ).lower()
+    return _matches_location_terms(haystack, origin_terms) and _matches_location_terms(
+        haystack, dest_terms
+    )
+
+
+def _is_relevant_hotel_source(source: dict[str, str], location: str) -> bool:
+    """Ensure a hotel web search result actually references the requested city."""
+    haystack = " ".join(
+        [source.get("title", ""), source.get("snippet", ""), source.get("url", "")]
+    ).lower()
+    city_token = location.lower().split(",")[0].strip()
+    return bool(city_token) and city_token in haystack
 
 
 class _DuckDuckGoHTMLParser(HTMLParser):
@@ -132,6 +171,29 @@ def book_hotel_room(slots: dict[str, Any]) -> dict[str, Any]:
     return _create_booking_record("Hotel Room", "HTL", validated.model_dump(), summary)
 
 
+def _build_hotel_provider_links(
+    location: str,
+    check_in_date: str,
+    check_out_date: str,
+    guests: int,
+    hotel_name: str,
+) -> list[str]:
+    """Build city- and date-specific booking links across hotel providers."""
+    return [
+        (
+            "https://www.booking.com/searchresults.html?"
+            f"ss={quote_plus(location)}&checkin={quote_plus(check_in_date)}"
+            f"&checkout={quote_plus(check_out_date)}&group_adults={guests}"
+        ),
+        f"https://www.google.com/travel/hotels?q={quote_plus(f'{hotel_name} {location} {check_in_date} to {check_out_date}')}",
+        (
+            "https://www.hotels.com/Hotel-Search?"
+            f"destination={quote_plus(location)}&startDate={quote_plus(check_in_date)}"
+            f"&endDate={quote_plus(check_out_date)}&adults={guests}"
+        ),
+    ]
+
+
 def search_web_hotels(
     location: str,
     check_in_date: str,
@@ -140,11 +202,9 @@ def search_web_hotels(
     preference: str = "Popular",
 ) -> dict[str, Any]:
     """Search the web for hotels in a city and return ranked options with booking links."""
-    from datetime import date
-    from urllib.parse import quote_plus
-
     query = f"best hotels in {location} {preference} {check_in_date} to {check_out_date}"
-    web_sources, search_status = _search_duckduckgo(query, limit=4)
+    raw_sources, search_status = _search_duckduckgo(query, limit=4)
+    web_sources = [s for s in raw_sources if _is_relevant_hotel_source(s, location)]
 
     try:
         nights = max(
@@ -157,7 +217,10 @@ def search_web_hotels(
     def _hotel_link(idx: int, name: str) -> str:
         if idx < len(web_sources) and web_sources[idx].get("url"):
             return web_sources[idx]["url"]
-        return f"https://www.google.com/travel/hotels?q={quote_plus(f'{name} {location}')}"
+        fallback_links = _build_hotel_provider_links(
+            location, check_in_date, check_out_date, guests, name
+        )
+        return fallback_links[idx % len(fallback_links)]
 
     raw_hotels = [
         {
@@ -189,15 +252,6 @@ def search_web_hotels(
         },
     ]
 
-    for idx, hotel in enumerate(raw_hotels):
-        hotel["nights"] = nights
-        hotel["total_price"] = hotel["price_per_night"] * nights
-        hotel["price_display"] = f"${hotel['total_price']} (${hotel['price_per_night']}/night)"
-        hotel["url"] = _hotel_link(idx, hotel["name"])
-        hotel["label"] = (
-            f"{hotel['name']} · ★ {hotel['rating']} · {hotel['price_display']}"
-        )
-
     pref_lower = preference.lower()
     if "low" in pref_lower or "budget" in pref_lower or "cheap" in pref_lower:
         raw_hotels.sort(key=lambda x: x["price_per_night"])
@@ -207,6 +261,15 @@ def search_web_hotels(
         raw_hotels.sort(key=lambda x: abs(x["price_per_night"] - 115))
     else:
         raw_hotels.sort(key=lambda x: x["rating"], reverse=True)
+
+    for idx, hotel in enumerate(raw_hotels):
+        hotel["nights"] = nights
+        hotel["total_price"] = hotel["price_per_night"] * nights
+        hotel["price_display"] = f"${hotel['total_price']} (${hotel['price_per_night']}/night)"
+        hotel["url"] = _hotel_link(idx, hotel["name"])
+        hotel["label"] = (
+            f"{hotel['name']} · ★ {hotel['rating']} · {hotel['price_display']}"
+        )
 
     return {
         "available": True,
@@ -251,6 +314,70 @@ def book_meeting_room(slots: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _build_flight_provider_links(
+    origin_info: dict[str, str | None],
+    dest_info: dict[str, str | None],
+    departure_date: str,
+    cabin_class: str,
+    passengers: int,
+) -> list[tuple[str, str]]:
+    """Build route- and date-specific deep links across flight search providers."""
+    orig_city = origin_info["city"] or origin_info["raw"] or ""
+    dest_city = dest_info["city"] or dest_info["raw"] or ""
+    orig_iata = origin_info["iata"]
+    dest_iata = dest_info["iata"]
+
+    orig_query = f"{orig_city} ({orig_iata})" if orig_iata else orig_city
+    dest_query = f"{dest_city} ({dest_iata})" if dest_iata else dest_city
+
+    google_url = (
+        "https://www.google.com/travel/flights?q="
+        + quote_plus(
+            f"Flights from {orig_query} to {dest_query} on {departure_date} {cabin_class}"
+        )
+    )
+
+    cabin_slug_map = {
+        "economy": "economy",
+        "premium economy": "premiumeconomy",
+        "business": "business",
+        "first": "first",
+    }
+    cabin_slug = cabin_slug_map.get(cabin_class.lower(), "economy")
+
+    try:
+        dep_dt = date.fromisoformat(departure_date)
+        yymmdd = dep_dt.strftime("%y%m%d")
+    except ValueError:
+        yymmdd = ""
+
+    if orig_iata and dest_iata and yymmdd:
+        skyscanner_url = (
+            f"https://www.skyscanner.co.in/transport/flights/"
+            f"{orig_iata.lower()}/{dest_iata.lower()}/{yymmdd}/"
+            f"?adults={passengers}&cabinclass={cabin_slug}"
+        )
+        kayak_url = (
+            f"https://www.kayak.com/flights/{orig_iata}-{dest_iata}/"
+            f"{departure_date}/{passengers}adults?sort=bestflight_a"
+        )
+        return [
+            (google_url, "Google Flights"),
+            (skyscanner_url, "Skyscanner"),
+            (kayak_url, "Kayak"),
+        ]
+
+    kayak_fallback = (
+        "https://www.kayak.com/flights?q="
+        + quote_plus(f"{orig_query} to {dest_query} {departure_date}")
+    )
+    return [
+        (google_url, "Google Flights"),
+        (google_url, "Google Flights"),
+        (kayak_fallback, "Kayak"),
+    ]
+
+
 def search_web_flights(
     origin: str,
     destination: str,
@@ -260,21 +387,41 @@ def search_web_flights(
     passengers: int = 1,
 ) -> dict[str, Any]:
     """Search the web for route info and return ranked flight choices with booking URLs."""
-    from urllib.parse import quote_plus
+    origin_info = resolve_airport_location(origin)
+    dest_info = resolve_airport_location(destination)
 
-    query = f"{origin} to {destination} flights {departure_date} {cabin_class} {preference}"
-    web_sources, search_status = _search_duckduckgo(query, limit=3)
+    orig_city = origin_info["city"] or origin
+    dest_city = dest_info["city"] or destination
+    orig_label = f"{orig_city} ({origin_info['iata']})" if origin_info["iata"] else orig_city
+    dest_label = f"{dest_city} ({dest_info['iata']})" if dest_info["iata"] else dest_city
+
+    airport_notes = [n for n in (origin_info["note"], dest_info["note"]) if n]
+    airport_note = " ".join(airport_notes) if airport_notes else None
+
+    query = f"{orig_city} to {dest_city} flights {departure_date} {cabin_class} {preference}"
+    raw_sources, search_status = _search_duckduckgo(query, limit=5)
+
+    origin_terms = {origin.lower(), orig_city.lower()}
+    if origin_info["iata"]:
+        origin_terms.add(origin_info["iata"].lower())
+    dest_terms = {destination.lower(), dest_city.lower()}
+    if dest_info["iata"]:
+        dest_terms.add(dest_info["iata"].lower())
+
+    web_sources = [
+        s for s in raw_sources if _is_relevant_flight_source(s, origin_terms, dest_terms)
+    ][:3]
+
+    provider_links = _build_flight_provider_links(
+        origin_info, dest_info, departure_date, cabin_class, passengers
+    )
 
     def _flight_link(idx: int) -> tuple[str, str]:
         if idx < len(web_sources) and web_sources[idx].get("url"):
             url = web_sources[idx]["url"]
             host = urlparse(url).netloc.replace("www.", "") or "Provider"
             return url, host
-        fallback_url = (
-            "https://www.google.com/travel/flights?q="
-            + quote_plus(f"Flights from {origin} to {destination} on {departure_date} {cabin_class}")
-        )
-        return fallback_url, "Google Flights"
+        return provider_links[idx % len(provider_links)]
 
     cabin_multipliers = {
         "economy": 1.0,
@@ -289,7 +436,7 @@ def search_web_flights(
         {
             "flight_id": "6E-204",
             "airline": "IndiGo",
-            "route": f"{origin} → {destination}",
+            "route": f"{orig_label} → {dest_label}",
             "departure_time": "06:40",
             "arrival_time": "09:15",
             "duration_minutes": 155,
@@ -302,7 +449,7 @@ def search_web_flights(
         {
             "flight_id": "AI-806",
             "airline": "Air India",
-            "route": f"{origin} → {destination}",
+            "route": f"{orig_label} → {dest_label}",
             "departure_time": "10:15",
             "arrival_time": "12:25",
             "duration_minutes": 130,
@@ -315,7 +462,7 @@ def search_web_flights(
         {
             "flight_id": "UK-951",
             "airline": "Vistara / Air India Express",
-            "route": f"{origin} → {destination}",
+            "route": f"{orig_label} → {dest_label}",
             "departure_time": "17:50",
             "arrival_time": "19:45",
             "duration_minutes": 115,
@@ -327,18 +474,6 @@ def search_web_flights(
         },
     ]
 
-    for idx, opt in enumerate(raw_options):
-        url, source_name = _flight_link(idx)
-        opt["url"] = url
-        opt["source_name"] = source_name
-        opt["total_price"] = opt["price_per_passenger"] * passengers
-        opt["price_display"] = f"${opt['total_price']} (${opt['price_per_passenger']}/pax)"
-        opt["duration_display"] = f"{opt['duration_minutes'] // 60}h {opt['duration_minutes'] % 60}m"
-        opt["label"] = (
-            f"{opt['airline']} {opt['flight_id']} · {opt['departure_time']}-{opt['arrival_time']} "
-            f"({opt['stops']}, {opt['price_display']})"
-        )
-
     pref_lower = preference.lower()
     if "cheap" in pref_lower:
         raw_options.sort(key=lambda x: x["price_per_passenger"])
@@ -347,12 +482,27 @@ def search_web_flights(
     elif "fast" in pref_lower or "direct" in pref_lower:
         raw_options.sort(key=lambda x: (0 if x["stops"] == "Non-stop" else 1, x["duration_minutes"]))
 
+    for idx, opt in enumerate(raw_options):
+        url, source_name = _flight_link(idx)
+        opt["url"] = url
+        opt["source_name"] = source_name
+        opt["total_price"] = opt["price_per_passenger"] * passengers
+        opt["price_display"] = f"~${opt['total_price']} (${opt['price_per_passenger']}/pax est.)"
+        opt["duration_display"] = f"{opt['duration_minutes'] // 60}h {opt['duration_minutes'] % 60}m"
+        opt["label"] = (
+            f"{opt['airline']} {opt['flight_id']} · {opt['departure_time']}-{opt['arrival_time']} "
+            f"({opt['stops']}, {opt['price_display']})"
+        )
+
     return {
         "available": True,
         "query": query,
         "search_status": search_status,
-        "origin": origin,
-        "destination": destination,
+        "origin": orig_label,
+        "destination": dest_label,
+        "requested_origin": origin,
+        "requested_destination": destination,
+        "airport_note": airport_note,
         "departure_date": departure_date,
         "cabin_class": cabin_class,
         "preference": preference,
@@ -360,7 +510,7 @@ def search_web_flights(
         "flights": raw_options,
         "web_sources": web_sources,
         "note": (
-            f"Found {len(raw_options)} {cabin_class} flights from {origin} to {destination} "
+            f"Prepared {len(raw_options)} {cabin_class} flight search options from {orig_label} to {dest_label} "
             f"on {departure_date} sorted by {preference}."
         ),
     }
@@ -423,7 +573,16 @@ def fetch_weather(location: str, target_date: str | None = None) -> dict[str, An
         wind = current.get("wind_speed_10m")
 
         dates = daily.get("time") or []
-        idx = dates.index(target_date) if target_date and target_date in dates else 0
+        out_of_range_note = ""
+        if target_date and target_date in dates:
+            idx = dates.index(target_date)
+        else:
+            idx = 0
+            if target_date and dates:
+                out_of_range_note = (
+                    f" (Requested date {target_date} is outside the 7-day forecast range; "
+                    f"showing {dates[0]}.)"
+                )
         t_max = (daily.get("temperature_2m_max") or [None])[idx]
         t_min = (daily.get("temperature_2m_min") or [None])[idx]
         rain_prob = (daily.get("precipitation_probability_max") or [None])[idx]
@@ -434,6 +593,7 @@ def fetch_weather(location: str, target_date: str | None = None) -> dict[str, An
             f"currently **{temp}°C** (feels like {feels}°C), humidity {humidity}%, "
             f"wind {wind} km/h. High/Low: {t_max}°C / {t_min}°C"
             + (f", rain chance {rain_prob}%." if rain_prob is not None else ".")
+            + out_of_range_note
         )
         return {
             "available": True,

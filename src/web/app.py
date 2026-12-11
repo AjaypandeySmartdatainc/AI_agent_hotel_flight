@@ -104,6 +104,9 @@ def create_app(
         hotels: list[dict[str, Any]] = []
         web_sources: list[dict[str, str]] = []
 
+        intent = state_values.get("intent")
+        booking_status = state_values.get("booking_status")
+
         if next_interrupt is not None:
             reply_text = next_interrupt.get("question") or str(next_interrupt)
             interrupt_type = next_interrupt.get("type")
@@ -116,10 +119,10 @@ def create_app(
             reply_text = state_values.get("final_response") or "Done."
             interrupt_type = None
             options = []
-            flights = state_values.get("flight_options") or []
-            web_sources = (state_values.get("availability_info") or {}).get("web_sources") or []
+            if intent == "flight_booking" and booking_status == "completed":
+                flights = state_values.get("flight_options") or []
+                web_sources = (state_values.get("availability_info") or {}).get("web_sources") or []
 
-        intent = state_values.get("intent")
         spec = DOMAIN_REGISTRY.get(intent) if intent else None
 
         return jsonify(

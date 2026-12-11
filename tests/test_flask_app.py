@@ -160,6 +160,8 @@ def test_flask_greeting_turn_and_js_bold_formatter_present() -> None:
     js = client.get("/static/app.js")
     assert js.status_code == 200
     assert b"renderFormattedText" in js.data
+    assert b"tap-validation-msg" in js.data
+    assert b"flight.route" in js.data
 
 
 def test_flask_flight_tap_tap_flow(monkeypatch) -> None:

@@ -51,10 +51,22 @@ function renderTapControls(wrapper, tapControls, intent) {
   const card = document.createElement("div");
   card.className = "tap-card";
   const selections = {};
+  const groupEls = {};
+  const validationMsg = document.createElement("div");
+  validationMsg.className = "tap-validation-msg hidden";
+
+  const clearValidationIfReady = () => {
+    const remaining = tapControls.filter((c) => !selections[c.field]);
+    if (remaining.length === 0) {
+      validationMsg.textContent = "";
+      validationMsg.classList.add("hidden");
+    }
+  };
 
   tapControls.forEach((ctrl) => {
     const group = document.createElement("div");
     group.className = "tap-group";
+    groupEls[ctrl.field] = group;
 
     const label = document.createElement("div");
     label.className = "tap-group-label";
@@ -79,6 +91,8 @@ function renderTapControls(wrapper, tapControls, intent) {
         chipButtons.forEach((b) => b.classList.remove("selected"));
         btn.classList.add("selected");
         selections[ctrl.field] = opt.value;
+        group.classList.remove("tap-group-missing");
+        clearValidationIfReady();
       });
       chipButtons.push(btn);
       chipsRow.appendChild(btn);
@@ -93,6 +107,8 @@ function renderTapControls(wrapper, tapControls, intent) {
         chipButtons.forEach((b) => b.classList.remove("selected"));
         if (dateInput.value) {
           selections[ctrl.field] = dateInput.value;
+          group.classList.remove("tap-group-missing");
+          clearValidationIfReady();
         }
       });
       chipsRow.appendChild(dateInput);
@@ -103,6 +119,7 @@ function renderTapControls(wrapper, tapControls, intent) {
   });
 
   if (tapControls.length > 1 || tapControls[0].input_type === "date") {
+    card.appendChild(validationMsg);
     const submitRow = document.createElement("div");
     submitRow.className = "tap-submit-row";
     const applyBtn = document.createElement("button");
@@ -110,10 +127,20 @@ function renderTapControls(wrapper, tapControls, intent) {
     applyBtn.className = "btn-primary";
     applyBtn.textContent = intent === "hotel_booking" ? "Search Hotels" : "Search Flights";
     applyBtn.addEventListener("click", () => {
-      const parts = tapControls
-        .filter((ctrl) => selections[ctrl.field])
-        .map((ctrl) => `${ctrl.label}: ${selections[ctrl.field]}`);
-      if (parts.length === 0) return;
+      const missingCtrls = tapControls.filter((ctrl) => !selections[ctrl.field]);
+      tapControls.forEach((ctrl) => {
+        if (!selections[ctrl.field]) {
+          groupEls[ctrl.field].classList.add("tap-group-missing");
+        } else {
+          groupEls[ctrl.field].classList.remove("tap-group-missing");
+        }
+      });
+      if (missingCtrls.length > 0) {
+        validationMsg.textContent = `Please select: ${missingCtrls.map((c) => c.label).join(", ")}`;
+        validationMsg.classList.remove("hidden");
+        return;
+      }
+      const parts = tapControls.map((ctrl) => `${ctrl.label}: ${selections[ctrl.field]}`);
       card.remove();
       sendMessage(parts.join(", "));
     });
@@ -152,7 +179,7 @@ function renderHotelCards(wrapper, hotels, webSources) {
   if (!hotels || hotels.length === 0) return;
 
   const list = document.createElement("div");
-  list.className = "flight-list";
+  list.className = "flight-list hotel-selection-list";
 
   hotels.forEach((hotel) => {
     const card = document.createElement("div");
@@ -224,7 +251,7 @@ function renderFlightCards(wrapper, flights, webSources) {
   if (!flights || flights.length === 0) return;
 
   const list = document.createElement("div");
-  list.className = "flight-list";
+  list.className = "flight-list hotel-selection-list";
 
   flights.forEach((flight) => {
     const hasSafeUrl =
@@ -255,7 +282,8 @@ function renderFlightCards(wrapper, flights, webSources) {
     meta.className = "flight-meta";
 
     const timing = document.createElement("span");
-    timing.textContent = `${flight.departure_time} → ${flight.arrival_time} · ${flight.duration_display} · ${flight.stops}`;
+    const routePrefix = flight.route ? `${flight.route} · ` : "";
+    timing.textContent = `${routePrefix}${flight.departure_time} → ${flight.arrival_time} · ${flight.duration_display} · ${flight.stops}`;
 
     const tag = document.createElement("span");
     tag.className = "flight-tag";
@@ -376,6 +404,7 @@ async function sendMessage(text) {
 
   starterPromptsEl.classList.add("hidden");
   renderQuickReplies([]);
+  document.querySelectorAll(".tap-card, .hotel-selection-list").forEach((el) => el.remove());
   appendMessage("user", trimmed);
   messageInput.value = "";
   sendBtn.disabled = true;

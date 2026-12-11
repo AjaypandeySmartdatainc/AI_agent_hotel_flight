@@ -167,6 +167,21 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.tap-group-missing {
+  border-color: rgba(248, 113, 113, 0.7);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.tap-validation-msg {
+  font-size: 0.8rem;
+  color: #fca5a5;
+  padding: 2px 6px;
 }
 
 .tap-group-label {

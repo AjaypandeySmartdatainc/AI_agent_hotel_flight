@@ -1,5 +1,6 @@
 """Pydantic schemas for intent analysis, slot validation, and domain registry."""
 
+import re
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal, Optional
@@ -14,6 +15,101 @@ SUPPORTED_INTENTS: tuple[str, ...] = (
     "meeting_room",
     "flight_booking",
 )
+
+# Maps normalized city names to (Airport City, IATA Code, optional nearby-airport note)
+CITY_AIRPORT_MAP: dict[str, tuple[str, str, str | None]] = {
+    "delhi": ("Delhi", "DEL", None),
+    "new delhi": ("Delhi", "DEL", None),
+    "mumbai": ("Mumbai", "BOM", None),
+    "bombay": ("Mumbai", "BOM", None),
+    "bengaluru": ("Bengaluru", "BLR", None),
+    "bangalore": ("Bengaluru", "BLR", None),
+    "chandigarh": ("Chandigarh", "IXC", None),
+    "hyderabad": ("Hyderabad", "HYD", None),
+    "chennai": ("Chennai", "MAA", None),
+    "kolkata": ("Kolkata", "CCU", None),
+    "goa": ("Goa", "GOI", None),
+    "pune": ("Pune", "PNQ", None),
+    "jaipur": ("Jaipur", "JAI", None),
+    "ahmedabad": ("Ahmedabad", "AMD", None),
+    "kochi": ("Kochi", "COK", None),
+    "cochin": ("Kochi", "COK", None),
+    "lucknow": ("Lucknow", "LKO", None),
+    "amritsar": ("Amritsar", "ATQ", None),
+    "srinagar": ("Srinagar", "SXR", None),
+    "raipur": ("Raipur", "RPR", None),
+    "patna": ("Patna", "PAT", None),
+    "bhubaneswar": ("Bhubaneswar", "BBI", None),
+    "guwahati": ("Guwahati", "GAU", None),
+    "indore": ("Indore", "IDR", None),
+    "varanasi": ("Varanasi", "VNS", None),
+    "london": ("London", "LHR", None),
+    "new york": ("New York", "JFK", None),
+    "san francisco": ("San Francisco", "SFO", None),
+    "los angeles": ("Los Angeles", "LAX", None),
+    "dubai": ("Dubai", "DXB", None),
+    "singapore": ("Singapore", "SIN", None),
+    "bangkok": ("Bangkok", "BKK", None),
+    "tokyo": ("Tokyo", "TYO", None),
+    "paris": ("Paris", "CDG", None),
+    "toronto": ("Toronto", "YYZ", None),
+    # Non-airport / satellite cities mapped to nearest commercial airport
+    "zirakpur": ("Chandigarh", "IXC", "Zirakpur has no airport; using nearest airport Chandigarh (IXC)."),
+    "mohali": ("Chandigarh", "IXC", "Mohali is served by Chandigarh International Airport (IXC)."),
+    "panchkula": ("Chandigarh", "IXC", "Panchkula has no airport; using nearest airport Chandigarh (IXC)."),
+    "kharar": ("Chandigarh", "IXC", "Kharar has no airport; using nearest airport Chandigarh (IXC)."),
+    "dera bassi": ("Chandigarh", "IXC", "Dera Bassi has no airport; using nearest airport Chandigarh (IXC)."),
+    "derabassi": ("Chandigarh", "IXC", "Dera Bassi has no airport; using nearest airport Chandigarh (IXC)."),
+    "noida": ("Delhi", "DEL", "Noida has no commercial airport; using nearest airport Delhi (DEL)."),
+    "greater noida": ("Delhi", "DEL", "Greater Noida is served by Delhi Airport (DEL)."),
+    "gurgaon": ("Delhi", "DEL", "Gurgaon is served by Delhi Airport (DEL)."),
+    "gurugram": ("Delhi", "DEL", "Gurugram is served by Delhi Airport (DEL)."),
+    "faridabad": ("Delhi", "DEL", "Faridabad is served by Delhi Airport (DEL)."),
+    "ghaziabad": ("Delhi", "DEL", "Ghaziabad is served by Delhi Airport (DEL)."),
+    "navi mumbai": ("Mumbai", "BOM", "Navi Mumbai is served by Mumbai Airport (BOM)."),
+    "thane": ("Mumbai", "BOM", "Thane is served by Mumbai Airport (BOM)."),
+    "howrah": ("Kolkata", "CCU", "Howrah is served by Kolkata Airport (CCU)."),
+    "secunderabad": ("Hyderabad", "HYD", "Secunderabad is served by Hyderabad Airport (HYD)."),
+}
+
+IATA_CITY_MAP: dict[str, str] = {
+    iata: city for city, iata, note in CITY_AIRPORT_MAP.values() if note is None
+}
+
+
+def resolve_airport_location(raw_location: str) -> dict[str, str | None]:
+    """Resolve a city or IATA code to its airport city, IATA code, and optional nearby note."""
+    cleaned = raw_location.strip()
+    paren_match = re.search(r"\(([A-Za-z]{3})\)", cleaned)
+    if paren_match:
+        iata = paren_match.group(1).upper()
+        city_part = re.sub(r"\s*\([A-Za-z]{3}\)\s*", "", cleaned).strip()
+        city = city_part or IATA_CITY_MAP.get(iata, iata)
+        return {"raw": cleaned, "city": city, "iata": iata, "note": None}
+
+    if len(cleaned) == 3 and cleaned.isalpha():
+        iata = cleaned.upper()
+        city = IATA_CITY_MAP.get(iata, iata)
+        return {"raw": cleaned, "city": city, "iata": iata, "note": None}
+
+    normalized = re.sub(r"\s+", " ", cleaned.lower().split(",")[0].strip())
+    if normalized in CITY_AIRPORT_MAP:
+        city, iata, note = CITY_AIRPORT_MAP[normalized]
+        return {"raw": cleaned, "city": city, "iata": iata, "note": note}
+
+    return {"raw": cleaned, "city": cleaned, "iata": None, "note": None}
+
+
+def _validate_iso_date(value: str, *, allow_past: bool = False) -> str:
+    """Validate YYYY-MM-DD format and optionally reject past dates."""
+    cleaned = value.strip()
+    try:
+        parsed = date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError("date must be a valid YYYY-MM-DD calendar date") from exc
+    if not allow_past and parsed < date.today():
+        raise ValueError("date cannot be in the past")
+    return cleaned
 
 
 def _coerce_positive_int(value: object) -> object:
@@ -101,17 +197,19 @@ class HotelBookingSlots(BaseModel):
     def _parse_guests(cls, value: object) -> object:
         return _coerce_positive_int(value)
 
+    @field_validator("check_in_date", "check_out_date")
+    @classmethod
+    def _validate_dates(cls, value: str) -> str:
+        return _validate_iso_date(value)
+
     @field_validator("check_out_date")
     @classmethod
     def _check_date_order(cls, value: str, info: ValidationInfo) -> str:
         check_in_raw = info.data.get("check_in_date")
         if not check_in_raw:
             return value
-        try:
-            check_in = date.fromisoformat(str(check_in_raw))
-            check_out = date.fromisoformat(value)
-        except ValueError:
-            return value
+        check_in = date.fromisoformat(str(check_in_raw))
+        check_out = date.fromisoformat(value)
         if check_out <= check_in:
             raise ValueError("check-out date must be after check-in date")
         return value
@@ -128,6 +226,11 @@ class ClinicalAppointmentSlots(BaseModel):
         description="Morning, afternoon, or specific time.",
     )
     reason: Optional[str] = Field(default=None, description="Optional symptoms or visit reason.")
+
+    @field_validator("preferred_date")
+    @classmethod
+    def _validate_preferred_date(cls, value: str) -> str:
+        return _validate_iso_date(value)
 
 
 class MeetingRoomSlots(BaseModel):
@@ -146,6 +249,19 @@ class MeetingRoomSlots(BaseModel):
     @classmethod
     def _parse_ints(cls, value: object) -> object:
         return _coerce_positive_int(value)
+
+    @field_validator("date")
+    @classmethod
+    def _validate_meeting_date(cls, value: str) -> str:
+        return _validate_iso_date(value)
+
+    @field_validator("start_time")
+    @classmethod
+    def _validate_start_time(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not any(ch.isdigit() for ch in cleaned):
+            raise ValueError("start time must include a valid time (e.g. 14:00 or 2:00 PM)")
+        return cleaned
 
 
 class FlightBookingSlots(BaseModel):
@@ -173,12 +289,46 @@ class FlightBookingSlots(BaseModel):
     def _parse_passengers(cls, value: object) -> object:
         return _coerce_positive_int(value)
 
+    @field_validator("departure_date")
+    @classmethod
+    def _validate_departure_date(cls, value: str) -> str:
+        return _validate_iso_date(value)
+
+    @field_validator("destination")
+    @classmethod
+    def _check_distinct_route(cls, value: str, info: ValidationInfo) -> str:
+        origin_raw = info.data.get("origin")
+        if not origin_raw:
+            return value
+        orig_info = resolve_airport_location(str(origin_raw))
+        dest_info = resolve_airport_location(value)
+        same_iata = orig_info["iata"] and dest_info["iata"] and orig_info["iata"] == dest_info["iata"]
+        same_city = (orig_info["city"] or "").lower() == (dest_info["city"] or "").lower()
+        if same_iata or same_city:
+            airport_label = (
+                f"{dest_info['city']} ({dest_info['iata']})"
+                if dest_info["iata"]
+                else (dest_info["city"] or value)
+            )
+            raise ValueError(
+                f"destination resolves to the same airport/city as origin ({airport_label}); "
+                "please choose a different destination"
+            )
+        return value
+
 
 class WeatherSlots(BaseModel):
     """Parameters for weather lookup tool."""
 
     location: str = Field(min_length=2, description="City or location name.")
     date: Optional[str] = Field(default=None, description="Optional date (YYYY-MM-DD).")
+
+    @field_validator("date")
+    @classmethod
+    def _validate_weather_date(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return _validate_iso_date(value, allow_past=True)
 
 
 @dataclass(frozen=True)

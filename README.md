@@ -256,4 +256,4 @@ Run the automated test suite with `pytest`:
 .venv/bin/pytest -v
 ```
 
-All **17 tests** across `tests/test_booking_agent.py` (13 tests) and `tests/test_flask_app.py` (4 tests) use deterministic scripted `IntentAnalyzer` implementations and mocked/offline-safe tool paths, so **no Gemini API key is required** to run the test suite.
+All **23 tests** across `tests/test_booking_agent.py` (19 tests) and `tests/test_flask_app.py` (4 tests) use deterministic scripted `IntentAnalyzer` implementations and mocked/offline-safe tool paths, so **no Gemini API key is required** to run the test suite.

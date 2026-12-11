@@ -601,3 +601,297 @@ def test_mid_flow_cancel_intent_routes_to_cancel_booking() -> None:
     res = graph.invoke(Command(resume="don't want to go"), cfg)
     assert res["booking_status"] == "cancelled"
     assert "cancelled" in res["final_response"].lower()
+
+
+def test_flight_search_resolves_nearby_airport_and_filters_irrelevant_links(monkeypatch) -> None:
+    from agent.services import search_web_flights
+
+    class _NoisySearchResp:
+        status_code = 200
+        text = (
+            '<div class="result">'
+            '<a class="result__a" href="https://www.google.com/travel/flights">Find Cheap Flights - Google</a>'
+            '<a class="result__snippet">Search flights worldwide.</a>'
+            "</div>"
+            '<div class="result">'
+            '<a class="result__a" href="https://www.skyscanner.com/">Compare Cheap Flights | Skyscanner</a>'
+            '<a class="result__snippet">Compare airline tickets everywhere.</a>'
+            "</div>"
+            '<div class="result">'
+            '<a class="result__a" href="https://www.makemytrip.com/flights/raipur-new_delhi-cheap-airtickets.html">Raipur to Delhi Flights</a>'
+            '<a class="result__snippet">Raipur to New Delhi cheap airtickets.</a>'
+            "</div>"
+        )
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None):
+            return _NoisySearchResp()
+
+    monkeypatch.setattr("agent.services.httpx.Client", _FakeClient)
+
+    res = search_web_flights(
+        origin="zirakpur",
+        destination="delhi",
+        departure_date="2026-12-13",
+        cabin_class="Premium Economy",
+        preference="Cheapest",
+        passengers=1,
+    )
+
+    assert res["origin"] == "Chandigarh (IXC)"
+    assert res["destination"] == "Delhi (DEL)"
+    assert "Chandigarh (IXC)" in (res["airport_note"] or "")
+    assert res["web_sources"] == []
+
+    urls = [f["url"] for f in res["flights"]]
+    assert all("raipur" not in u.lower() for u in urls)
+    assert urls[0].startswith("https://www.google.com/travel/flights?q=")
+    assert "Chandigarh" in urls[0] and "Delhi" in urls[0]
+    assert "skyscanner.co.in/transport/flights/ixc/del/261213/" in urls[1]
+    assert "kayak.com/flights/IXC-DEL/2026-12-13/1adults" in urls[2]
+
+
+def test_hotel_search_filters_off_city_links_and_uses_city_deep_links(monkeypatch) -> None:
+    from agent.services import search_web_hotels
+
+    class _OffCityResp:
+        status_code = 200
+        text = (
+            '<div class="result">'
+            '<a class="result__a" href="https://example.com/london-hotels">Best Hotels in London</a>'
+            '<a class="result__snippet">Stay in central London.</a>'
+            "</div>"
+        )
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None):
+            return _OffCityResp()
+
+    monkeypatch.setattr("agent.services.httpx.Client", _FakeClient)
+
+    res = search_web_hotels(
+        location="Jaipur",
+        check_in_date="2026-12-20",
+        check_out_date="2026-12-22",
+        guests=2,
+        preference="Low Price",
+    )
+    assert res["web_sources"] == []
+    assert "booking.com/searchresults.html" in res["hotels"][0]["url"]
+    assert "Jaipur" in res["hotels"][0]["url"]
+
+
+def test_partial_slot_validation_catches_past_dates_and_same_airport_route() -> None:
+    # Flight: Zirakpur -> Chandigarh both resolve to Chandigarh (IXC), and past date is rejected immediately
+    analyzer = ScriptedAnalyzer(
+        analyses=[
+            IntentAnalysis(
+                intent="flight_booking",
+                confidence=0.95,
+                extracted_slots=[
+                    SlotEntry(name="origin", value="Zirakpur"),
+                    SlotEntry(name="destination", value="Chandigarh"),
+                    SlotEntry(name="departure_date", value="2025-01-10"),
+                ],
+            ),
+            IntentAnalysis(
+                intent="flight_booking",
+                confidence=0.97,
+                extracted_slots=[
+                    SlotEntry(name="destination", value="Delhi"),
+                    SlotEntry(name="departure_date", value="2026-12-20"),
+                    SlotEntry(name="cabin_class", value="Economy"),
+                    SlotEntry(name="preference", value="Cheapest"),
+                    SlotEntry(name="passengers", value="1"),
+                ],
+            ),
+        ]
+    )
+    graph = build_graph(analyzer=analyzer)
+    cfg = {"configurable": {"thread_id": "test-same-airport"}}
+
+    graph.invoke(_initial_state("Fly from Zirakpur to Chandigarh on 2025-01-10"), cfg)
+    intr = _pending_interrupt(graph, cfg)
+    assert intr["type"] == "slot_filling"
+    assert "destination" in intr["missing_slots"]
+    assert "same airport/city" in intr["question"].lower()
+
+    res = graph.invoke(
+        Command(resume="Delhi on 2026-12-20, Economy, Cheapest, 1 passenger"),
+        cfg,
+    )
+    assert res["booking_status"] == "completed"
+    assert "Chandigarh (IXC)" in res["final_response"]
+    assert "Delhi (DEL)" in res["final_response"]
+
+
+def test_hotel_tap_controls_checkout_relative_to_checkin_and_selection_cancel_or_switch() -> None:
+    # 1. Check-out tap options adapt to check_in_date and cancel during hotel_selection works
+    analyzer = ScriptedAnalyzer(
+        analyses=[
+            IntentAnalysis(
+                intent="hotel_booking",
+                confidence=0.96,
+                extracted_slots=[
+                    SlotEntry(name="location", value="Goa"),
+                    SlotEntry(name="check_in_date", value="2026-12-25"),
+                ],
+            ),
+            IntentAnalysis(
+                intent="hotel_booking",
+                confidence=0.98,
+                extracted_slots=[
+                    SlotEntry(name="check_out_date", value="2026-12-27"),
+                    SlotEntry(name="guests", value="2"),
+                    SlotEntry(name="preference", value="Popular"),
+                ],
+            ),
+        ]
+    )
+    graph = build_graph(analyzer=analyzer)
+    cfg = {"configurable": {"thread_id": "test-hotel-tap-rel"}}
+
+    graph.invoke(_initial_state("Hotel in Goa checking in 2026-12-25"), cfg)
+    intr1 = _pending_interrupt(graph, cfg)
+    assert intr1["type"] == "slot_filling"
+    co_ctrl = next(c for c in intr1["tap_controls"] if c["field"] == "check_out_date")
+    assert co_ctrl["min_date"] == "2026-12-26"
+    assert co_ctrl["options"][0]["value"] == "2026-12-26"
+
+    graph.invoke(Command(resume="2026-12-27, 2 guests, Popular"), cfg)
+    intr_sel = _pending_interrupt(graph, cfg)
+    assert intr_sel["type"] == "hotel_selection"
+
+    res_cancel = graph.invoke(Command(resume="cancel"), cfg)
+    assert res_cancel["booking_status"] == "cancelled"
+    assert "cancelled" in res_cancel["final_response"].lower()
+
+    # 2. Numeric selection ("2") and mid-selection intent switch
+    analyzer_switch = ScriptedAnalyzer(
+        analyses=[
+            IntentAnalysis(
+                intent="hotel_booking",
+                confidence=0.96,
+                extracted_slots=[
+                    SlotEntry(name="location", value="Pune"),
+                    SlotEntry(name="check_in_date", value="2026-12-20"),
+                    SlotEntry(name="check_out_date", value="2026-12-22"),
+                    SlotEntry(name="guests", value="1"),
+                    SlotEntry(name="preference", value="Low Price"),
+                ],
+            ),
+            IntentAnalysis(
+                intent="clinical_appointment",
+                confidence=0.97,
+                extracted_slots=[
+                    SlotEntry(name="specialty_or_doctor", value="Dr. Sen"),
+                    SlotEntry(name="preferred_date", value="2026-12-21"),
+                    SlotEntry(name="patient_name", value="Rohan Das"),
+                ],
+            ),
+        ]
+    )
+    graph2 = build_graph(analyzer=analyzer_switch)
+    cfg2 = {"configurable": {"thread_id": "test-hotel-sel-switch"}}
+    graph2.invoke(_initial_state("Hotel in Pune 2026-12-20 to 2026-12-22 1 guest Low Price"), cfg2)
+    assert _pending_interrupt(graph2, cfg2)["type"] == "hotel_selection"
+
+    graph2.invoke(Command(resume="Actually book a doctor appointment with Dr. Sen on 2026-12-21 for Rohan Das"), cfg2)
+    intr_conf = _pending_interrupt(graph2, cfg2)
+    assert intr_conf["type"] == "confirmation"
+    assert intr_conf["intent"] == "clinical_appointment"
+
+
+def test_clinical_and_meeting_past_date_and_invalid_time_reprompt() -> None:
+    analyzer = ScriptedAnalyzer(
+        analyses=[
+            IntentAnalysis(
+                intent="meeting_room",
+                confidence=0.95,
+                extracted_slots=[
+                    SlotEntry(name="date", value="2025-05-01"),
+                    SlotEntry(name="start_time", value="morning"),
+                    SlotEntry(name="duration_minutes", value="30"),
+                    SlotEntry(name="capacity", value="5"),
+                ],
+            ),
+            IntentAnalysis(
+                intent="meeting_room",
+                confidence=0.98,
+                extracted_slots=[
+                    SlotEntry(name="date", value="2026-12-20"),
+                    SlotEntry(name="start_time", value="10:30 AM"),
+                ],
+            ),
+        ]
+    )
+    graph = build_graph(analyzer=analyzer)
+    cfg = {"configurable": {"thread_id": "test-meeting-invalid"}}
+
+    graph.invoke(_initial_state("Meeting room on 2025-05-01 morning 30 mins 5 people"), cfg)
+    intr = _pending_interrupt(graph, cfg)
+    assert intr["type"] == "slot_filling"
+    assert set(intr["missing_slots"]) == {"date", "start_time"}
+
+    graph.invoke(Command(resume="2026-12-20 at 10:30 AM"), cfg)
+    assert _pending_interrupt(graph, cfg)["type"] == "confirmation"
+    res = graph.invoke(Command(resume="confirm"), cfg)
+    assert res["booking_status"] == "completed"
+    assert res["booking_result"]["confirmation_id"].startswith("MTG-")
+
+
+def test_weather_out_of_range_date_adds_notice(monkeypatch) -> None:
+    from agent.services import fetch_weather
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None):
+            if "geocoding" in url:
+                return _FakeResp({"results": [{"name": "Delhi", "country": "India", "latitude": 28.6, "longitude": 77.2}]})
+            return _FakeResp(
+                {
+                    "current": {"temperature_2m": 20.0, "apparent_temperature": 19.0, "relative_humidity_2m": 50, "weather_code": 0, "wind_speed_10m": 8.0},
+                    "daily": {"time": ["2026-12-11"], "temperature_2m_max": [23.0], "temperature_2m_min": [11.0], "precipitation_probability_max": [0]},
+                }
+            )
+
+    monkeypatch.setattr("agent.services.httpx.Client", _FakeClient)
+    res = fetch_weather("Delhi", target_date="2026-12-30")
+    assert res["available"] is True
+    assert "outside the 7-day forecast range" in res["summary"]

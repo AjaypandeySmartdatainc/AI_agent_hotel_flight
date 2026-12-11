@@ -14,6 +14,7 @@ from agent.nodes import (
     route_after_availability,
     route_after_confirm,
     route_after_intent,
+    route_after_selection,
     route_after_slots,
 )
 from agent.state import AgentState
@@ -113,7 +114,15 @@ def build_graph(
         },
     )
     workflow.add_edge("finalize_flight_search", END)
-    workflow.add_edge("select_option", "confirm_booking")
+    workflow.add_conditional_edges(
+        "select_option",
+        route_after_selection,
+        {
+            "confirm_booking": "confirm_booking",
+            "cancel_booking": "cancel_booking",
+            "understand_intent": "understand_intent",
+        },
+    )
 
     workflow.add_edge("confirm_booking", "parse_confirmation")
     workflow.add_conditional_edges(
