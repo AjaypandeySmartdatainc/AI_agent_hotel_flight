@@ -12,7 +12,6 @@ from agent.state import IntentType
 SUPPORTED_INTENTS: tuple[str, ...] = (
     "hotel_booking",
     "clinical_appointment",
-    "meeting_room",
     "flight_booking",
 )
 
@@ -134,7 +133,7 @@ class IntentAnalysis(BaseModel):
     intent: IntentType = Field(
         description=(
             "Classified user intent: greeting, hotel_booking, clinical_appointment, "
-            "meeting_room, flight_booking, weather, ambiguous (when multiple booking "
+            "flight_booking, weather, ambiguous (when multiple booking "
             "types fit, e.g. 'book a room'), or out_of_scope."
         )
     )
@@ -147,7 +146,7 @@ class IntentAnalysis(BaseModel):
         default_factory=list,
         description=(
             "Plausible domain intents when intent is ambiguous or confidence is low, "
-            "e.g. ['hotel_booking', 'clinical_appointment', 'meeting_room']."
+            "e.g. ['hotel_booking', 'clinical_appointment']."
         ),
     )
     extracted_slots: list[SlotEntry] = Field(
@@ -218,50 +217,26 @@ class HotelBookingSlots(BaseModel):
 class ClinicalAppointmentSlots(BaseModel):
     """Required and optional details for booking a clinical/medical appointment."""
 
-    specialty_or_doctor: str = Field(min_length=2, description="Medical specialty or doctor name.")
+    specialty_or_doctor: str = Field(min_length=2, description="Medical specialty, doctor name, or condition.")
     preferred_date: str = Field(min_length=4, description="Appointment date (YYYY-MM-DD).")
     patient_name: str = Field(min_length=2, description="Full name of the patient.")
     time_preference: Optional[str] = Field(
         default="any available",
         description="Morning, afternoon, or specific time.",
     )
-    reason: Optional[str] = Field(default=None, description="Optional symptoms or visit reason.")
+    reason: Optional[str] = Field(
+        default=None,
+        description="Disease, condition, symptoms, or visit reason.",
+    )
+    clinic_location: Optional[str] = Field(
+        default=None,
+        description="Optional city or area for searching nearby doctors and hospitals.",
+    )
 
     @field_validator("preferred_date")
     @classmethod
     def _validate_preferred_date(cls, value: str) -> str:
         return _validate_iso_date(value)
-
-
-class MeetingRoomSlots(BaseModel):
-    """Required and optional details for reserving a meeting or conference room."""
-
-    date: str = Field(min_length=4, description="Meeting date (YYYY-MM-DD).")
-    start_time: str = Field(min_length=2, description="Start time (e.g. 14:00 or 2:00 PM).")
-    duration_minutes: int = Field(ge=15, le=480, description="Duration in minutes.")
-    capacity: int = Field(ge=1, le=200, description="Number of attendees.")
-    av_equipment: Optional[str] = Field(
-        default="standard display",
-        description="Optional AV/projector needs.",
-    )
-
-    @field_validator("duration_minutes", "capacity", mode="before")
-    @classmethod
-    def _parse_ints(cls, value: object) -> object:
-        return _coerce_positive_int(value)
-
-    @field_validator("date")
-    @classmethod
-    def _validate_meeting_date(cls, value: str) -> str:
-        return _validate_iso_date(value)
-
-    @field_validator("start_time")
-    @classmethod
-    def _validate_start_time(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not any(ch.isdigit() for ch in cleaned):
-            raise ValueError("start time must include a valid time (e.g. 14:00 or 2:00 PM)")
-        return cleaned
 
 
 class FlightBookingSlots(BaseModel):
@@ -363,29 +338,16 @@ DOMAIN_REGISTRY: dict[str, DomainSpec] = {
     "clinical_appointment": DomainSpec(
         intent="clinical_appointment",
         display_name="Clinical Appointment",
-        description="Doctor consultations, clinic visits, checkups, and medical exam rooms.",
+        description="Doctor consultations, hospitals, disease/symptom care, checkups, and medical appointments.",
         schema=ClinicalAppointmentSlots,
         required_fields=("specialty_or_doctor", "preferred_date", "patient_name"),
         field_prompts={
-            "specialty_or_doctor": "medical specialty or doctor name",
+            "specialty_or_doctor": "medical specialty, doctor name, or disease/symptoms",
             "preferred_date": "preferred appointment date",
             "patient_name": "patient's full name",
             "time_preference": "preferred time of day",
-            "reason": "reason for the visit",
-        },
-    ),
-    "meeting_room": DomainSpec(
-        intent="meeting_room",
-        display_name="Meeting Room",
-        description="Conference rooms, office workspaces, or team meeting reservations.",
-        schema=MeetingRoomSlots,
-        required_fields=("date", "start_time", "duration_minutes", "capacity"),
-        field_prompts={
-            "date": "meeting date",
-            "start_time": "start time",
-            "duration_minutes": "duration (in minutes)",
-            "capacity": "number of attendees",
-            "av_equipment": "any AV/projector requirements",
+            "reason": "disease, symptoms, or reason for the visit",
+            "clinic_location": "city or preferred hospital area",
         },
     ),
     "flight_booking": DomainSpec(

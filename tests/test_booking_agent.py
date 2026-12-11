@@ -75,7 +75,7 @@ def test_ambiguous_room_disambiguates_to_hotel_booking() -> None:
             IntentAnalysis(
                 intent="ambiguous",
                 confidence=0.35,
-                candidate_intents=["hotel_booking", "clinical_appointment", "meeting_room"],
+                candidate_intents=["hotel_booking", "clinical_appointment"],
                 extracted_slots=[],
             ),
             IntentAnalysis(
@@ -108,7 +108,7 @@ def test_ambiguous_room_disambiguates_to_hotel_booking() -> None:
     graph.invoke(_initial_state("Book me a room"), config)
     intr1 = _pending_interrupt(graph, config)
     assert intr1["type"] == "intent_clarification"
-    assert len(intr1["options"]) == 3
+    assert len(intr1["options"]) == 2
 
     graph.invoke(Command(resume="I need a hotel room"), config)
     intr2 = _pending_interrupt(graph, config)
@@ -175,37 +175,6 @@ def test_ambiguous_room_disambiguates_to_clinical_appointment() -> None:
     result = graph.invoke(Command(resume="yes, book it"), config)
     assert result["booking_status"] == "completed"
     assert result["booking_result"]["confirmation_id"].startswith("CLN-")
-
-
-def test_direct_meeting_room_skips_clarification_and_slot_prompts() -> None:
-    analyzer = ScriptedAnalyzer(
-        analyses=[
-            IntentAnalysis(
-                intent="meeting_room",
-                confidence=0.97,
-                extracted_slots=[
-                    SlotEntry(name="date", value="2026-12-14"),
-                    SlotEntry(name="start_time", value="14:00"),
-                    SlotEntry(name="duration_minutes", value="60 minutes"),
-                    SlotEntry(name="capacity", value="6"),
-                ],
-            )
-        ]
-    )
-    graph = build_graph(analyzer=analyzer)
-    config = {"configurable": {"thread_id": "test-meeting-1"}}
-
-    graph.invoke(
-        _initial_state("Book a meeting room for 6 people on 2026-12-14 at 14:00 for 60 minutes"),
-        config,
-    )
-    intr = _pending_interrupt(graph, config)
-    assert intr["type"] == "confirmation"
-    assert intr["slots"]["duration_minutes"] == 60
-
-    result = graph.invoke(Command(resume="confirm"), config)
-    assert result["booking_status"] == "completed"
-    assert result["booking_result"]["confirmation_id"].startswith("MTG-")
 
 
 def test_mid_conversation_intent_switch_resets_incompatible_slots() -> None:
@@ -318,16 +287,15 @@ def test_greeting_then_booking_flow() -> None:
             IntentAnalysis(
                 intent="ambiguous",
                 confidence=0.35,
-                candidate_intents=["hotel_booking", "clinical_appointment", "meeting_room"],
+                candidate_intents=["hotel_booking", "clinical_appointment"],
             ),
             IntentAnalysis(
-                intent="meeting_room",
+                intent="clinical_appointment",
                 confidence=0.96,
                 extracted_slots=[
-                    SlotEntry(name="date", value="2026-12-16"),
-                    SlotEntry(name="start_time", value="10:00"),
-                    SlotEntry(name="duration_minutes", value="45"),
-                    SlotEntry(name="capacity", value="4"),
+                    SlotEntry(name="specialty_or_doctor", value="Dermatology"),
+                    SlotEntry(name="preferred_date", value="2026-12-16"),
+                    SlotEntry(name="patient_name", value="Karan Malhotra"),
                 ],
             ),
         ]
@@ -345,7 +313,7 @@ def test_greeting_then_booking_flow() -> None:
     assert intr2["type"] == "intent_clarification"
 
     graph.invoke(
-        Command(resume="meeting room on 2026-12-16 at 10:00 for 45 mins for 4 people"),
+        Command(resume="clinical appointment for dermatology on 2026-12-16 for Karan Malhotra"),
         cfg,
     )
     intr3 = _pending_interrupt(graph, cfg)
@@ -353,7 +321,7 @@ def test_greeting_then_booking_flow() -> None:
 
     res = graph.invoke(Command(resume="confirm"), cfg)
     assert res["booking_status"] == "completed"
-    assert res["booking_result"]["confirmation_id"].startswith("MTG-")
+    assert res["booking_result"]["confirmation_id"].startswith("CLN-")
 
 
 def test_invalid_slot_value_triggers_reprompt() -> None:
@@ -820,42 +788,40 @@ def test_hotel_tap_controls_checkout_relative_to_checkin_and_selection_cancel_or
     assert intr_conf["intent"] == "clinical_appointment"
 
 
-def test_clinical_and_meeting_past_date_and_invalid_time_reprompt() -> None:
+def test_clinical_past_date_reprompts() -> None:
     analyzer = ScriptedAnalyzer(
         analyses=[
             IntentAnalysis(
-                intent="meeting_room",
+                intent="clinical_appointment",
                 confidence=0.95,
                 extracted_slots=[
-                    SlotEntry(name="date", value="2025-05-01"),
-                    SlotEntry(name="start_time", value="morning"),
-                    SlotEntry(name="duration_minutes", value="30"),
-                    SlotEntry(name="capacity", value="5"),
+                    SlotEntry(name="specialty_or_doctor", value="Cardiology"),
+                    SlotEntry(name="preferred_date", value="2025-05-01"),
+                    SlotEntry(name="patient_name", value="Ananya Roy"),
                 ],
             ),
             IntentAnalysis(
-                intent="meeting_room",
+                intent="clinical_appointment",
                 confidence=0.98,
                 extracted_slots=[
-                    SlotEntry(name="date", value="2026-12-20"),
-                    SlotEntry(name="start_time", value="10:30 AM"),
+                    SlotEntry(name="preferred_date", value="2026-12-20"),
                 ],
             ),
         ]
     )
     graph = build_graph(analyzer=analyzer)
-    cfg = {"configurable": {"thread_id": "test-meeting-invalid"}}
+    cfg = {"configurable": {"thread_id": "test-clinical-past-date"}}
 
-    graph.invoke(_initial_state("Meeting room on 2025-05-01 morning 30 mins 5 people"), cfg)
+    graph.invoke(_initial_state("Cardiology appointment on 2025-05-01 for Ananya Roy"), cfg)
     intr = _pending_interrupt(graph, cfg)
     assert intr["type"] == "slot_filling"
-    assert set(intr["missing_slots"]) == {"date", "start_time"}
+    assert intr["missing_slots"] == ["preferred_date"]
 
-    graph.invoke(Command(resume="2026-12-20 at 10:30 AM"), cfg)
+    graph.invoke(Command(resume="2026-12-20"), cfg)
     assert _pending_interrupt(graph, cfg)["type"] == "confirmation"
     res = graph.invoke(Command(resume="confirm"), cfg)
     assert res["booking_status"] == "completed"
-    assert res["booking_result"]["confirmation_id"].startswith("MTG-")
+    assert res["booking_result"]["confirmation_id"].startswith("CLN-")
 
 
 def test_weather_out_of_range_date_adds_notice(monkeypatch) -> None:
@@ -895,3 +861,104 @@ def test_weather_out_of_range_date_adds_notice(monkeypatch) -> None:
     res = fetch_weather("Delhi", target_date="2026-12-30")
     assert res["available"] is True
     assert "outside the 7-day forecast range" in res["summary"]
+
+
+def test_clinical_search_fetches_doctors_hospitals_and_disease_links(monkeypatch) -> None:
+    from agent.services import search_web_clinical_options
+
+    class _ClinicalSearchResp:
+        def __init__(self, text: str) -> None:
+            self.status_code = 200
+            self.text = text
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None):
+            q = (params or {}).get("q", "").lower()
+            if "mayo" in q or "symptoms" in q:
+                return _ClinicalSearchResp(
+                    '<div class="result">'
+                    '<a class="result__a" href="https://example.org/diabetes-guide">Diabetes Symptoms & Treatment</a>'
+                    '<a class="result__snippet">Overview of diabetes care and blood sugar management.</a>'
+                    "</div>"
+                )
+            return _ClinicalSearchResp(
+                '<div class="result">'
+                '<a class="result__a" href="https://example.org/delhi-endocrinology">Top Endocrinology Doctors in Delhi for Diabetes</a>'
+                '<a class="result__snippet">Book diabetes specialists at leading Delhi hospitals.</a>'
+                "</div>"
+            )
+
+    monkeypatch.setattr("agent.services.httpx.Client", _FakeClient)
+
+    res = search_web_clinical_options(
+        specialty_or_doctor="diabetes",
+        preferred_date="2026-12-20",
+        reason="diabetes",
+        location="Delhi",
+    )
+    assert res["specialty"] == "Endocrinology"
+    assert len(res["clinical_options"]) == 3
+    assert res["clinical_options"][0]["url"] == "https://example.org/delhi-endocrinology"
+    assert "Delhi" in res["clinical_options"][0]["hospital_name"]
+    assert res["clinical_options"][1]["url"].startswith("https://www.google.com/search?q=")
+    assert any(s["url"] == "https://example.org/diabetes-guide" for s in res["web_sources"])
+
+
+def test_clinical_graph_flow_with_disease_and_offline_fallback_links(monkeypatch) -> None:
+    import httpx
+
+    class _OfflineClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None):
+            raise httpx.ConnectError("offline test")
+
+    monkeypatch.setattr("agent.services.httpx.Client", _OfflineClient)
+
+    analyzer = ScriptedAnalyzer(
+        analyses=[
+            IntentAnalysis(
+                intent="clinical_appointment",
+                confidence=0.96,
+                extracted_slots=[
+                    SlotEntry(name="specialty_or_doctor", value="Cardiology"),
+                    SlotEntry(name="reason", value="chest pain"),
+                    SlotEntry(name="clinic_location", value="Mumbai"),
+                    SlotEntry(name="preferred_date", value="2026-12-22"),
+                    SlotEntry(name="patient_name", value="Asha Verma"),
+                ],
+            )
+        ]
+    )
+    graph = build_graph(analyzer=analyzer)
+    cfg = {"configurable": {"thread_id": "test-clinical-disease"}}
+
+    graph.invoke(_initial_state("Book cardiology for chest pain in Mumbai on 2026-12-22 for Asha Verma"), cfg)
+    intr = _pending_interrupt(graph, cfg)
+    assert intr["type"] == "confirmation"
+    assert len(intr["clinical_options"]) == 3
+    assert "practo.com" in intr["clinical_options"][0]["url"]
+    assert any("medlineplus" in s["url"] for s in intr["web_sources"])
+    assert "Matched Doctors & Hospitals" in intr["question"]
+    assert "Disease & Care Resources" in intr["question"]
+
+    res = graph.invoke(Command(resume="confirm"), cfg)
+    assert res["booking_status"] == "completed"
+    assert res["booking_result"]["confirmation_id"].startswith("CLN-")
+    assert len(res["booking_result"]["clinical_options"]) == 3

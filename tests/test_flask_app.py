@@ -50,7 +50,7 @@ def test_flask_ui_routes_and_chat_disambiguation_flow() -> None:
             IntentAnalysis(
                 intent="ambiguous",
                 confidence=0.3,
-                candidate_intents=["hotel_booking", "clinical_appointment", "meeting_room"],
+                candidate_intents=["hotel_booking", "clinical_appointment"],
             ),
             IntentAnalysis(
                 intent="hotel_booking",
@@ -87,7 +87,7 @@ def test_flask_ui_routes_and_chat_disambiguation_flow() -> None:
     data1 = turn1.get_json()
     thread_id = data1["thread_id"]
     assert data1["interrupt_type"] == "intent_clarification"
-    assert len(data1["options"]) == 3
+    assert len(data1["options"]) == 2
 
     # 4. Clarify + fill slots -> hotel tap-tap selection
     turn2 = client.post(
@@ -134,7 +134,7 @@ def test_flask_greeting_turn_and_js_bold_formatter_present() -> None:
             IntentAnalysis(
                 intent="ambiguous",
                 confidence=0.3,
-                candidate_intents=["hotel_booking", "clinical_appointment", "meeting_room"],
+                candidate_intents=["hotel_booking", "clinical_appointment"],
             ),
         ]
     )
@@ -155,13 +155,14 @@ def test_flask_greeting_turn_and_js_bold_formatter_present() -> None:
     assert turn2.status_code == 200
     data2 = turn2.get_json()
     assert data2["interrupt_type"] == "intent_clarification"
-    assert len(data2["options"]) == 3
+    assert len(data2["options"]) == 2
 
     js = client.get("/static/app.js")
     assert js.status_code == 200
     assert b"renderFormattedText" in js.data
     assert b"tap-validation-msg" in js.data
     assert b"flight.route" in js.data
+    assert b"renderClinicalCards" in js.data
 
 
 def test_flask_flight_tap_tap_flow(monkeypatch) -> None:
@@ -239,3 +240,59 @@ def test_flask_reset_endpoint_returns_fresh_thread() -> None:
     assert resp1.status_code == 200
     assert resp2.status_code == 200
     assert resp1.get_json()["thread_id"] != resp2.get_json()["thread_id"]
+
+
+def test_flask_clinical_appointment_returns_doctors_hospitals_and_disease_links(monkeypatch) -> None:
+    import httpx
+
+    class _OfflineClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None):
+            raise httpx.ConnectError("offline test")
+
+    monkeypatch.setattr("agent.services.httpx.Client", _OfflineClient)
+    analyzer = FlaskTestAnalyzer(
+        analyses=[
+            IntentAnalysis(
+                intent="clinical_appointment",
+                confidence=0.96,
+                extracted_slots=[
+                    SlotEntry(name="specialty_or_doctor", value="Neurology"),
+                    SlotEntry(name="reason", value="migraine"),
+                    SlotEntry(name="clinic_location", value="Chandigarh"),
+                    SlotEntry(name="preferred_date", value="2026-12-22"),
+                    SlotEntry(name="patient_name", value="Neha Singh"),
+                ],
+            )
+        ]
+    )
+    app = create_app(analyzer=analyzer)
+    client = app.test_client()
+
+    t1 = client.post(
+        "/api/chat",
+        json={"message": "Book a doctor for migraine in Chandigarh on 2026-12-22 for Neha Singh"},
+    )
+    d1 = t1.get_json()
+    assert t1.status_code == 200
+    assert d1["interrupt_type"] == "confirmation"
+    assert len(d1["clinical_options"]) == 3
+    assert any("mayoclinic.org" in s["url"] for s in d1["web_sources"])
+
+    t2 = client.post(
+        "/api/chat",
+        json={"thread_id": d1["thread_id"], "message": "confirm"},
+    )
+    d2 = t2.get_json()
+    assert t2.status_code == 200
+    assert d2["booking_status"] == "completed"
+    assert len(d2["clinical_options"]) == 3
+    assert len(d2["web_sources"]) >= 2

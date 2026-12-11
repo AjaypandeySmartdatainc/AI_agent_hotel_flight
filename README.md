@@ -2,7 +2,7 @@
 
 A stateful, multi-turn conversational AI assistant built with **LangGraph**, **Google Gemini** (`langchain-google-genai`), **Pydantic v2**, and **Flask**.
 
-It resolves ambiguous requests (for example, *"Book me a room"* → **Hotel Room** vs. **Clinical Appointment** vs. **Meeting Room**), collects and validates required domain slots, supports mid-conversation intent switching, runs availability/weather tools, presents interactive tap-tap controls and option cards, and confirms with the user before executing bookings using LangGraph `interrupt()` and `Command(resume=...)`.
+It resolves ambiguous requests (for example, *"Book me a room"* → **Hotel Room** vs. **Clinical Appointment**), collects and validates required domain slots, supports mid-conversation intent switching, runs availability/weather tools, presents interactive tap-tap controls and option cards, and confirms with the user before executing bookings using LangGraph `interrupt()` and `Command(resume=...)`.
 
 ---
 
@@ -29,7 +29,7 @@ It resolves ambiguous requests (for example, *"Book me a room"* → **Hotel Room
 - **Human-in-the-Loop Interrupts**: Pauses graph execution cleanly at greetings, disambiguation, slot prompts, hotel selection, and final booking confirmation via LangGraph `interrupt()`, resuming seamlessly with `Command(resume=...)` across both Web and CLI clients.
 - **Confirmation with Edit & Cancel Support**: Before finalizing a booking, the assistant summarizes all collected details and availability notes. Users can **confirm**, **request edits** (returning to intent/slot processing), or **cancel** at any point.
 - **Interactive Tap-Tap Controls & Option Cards**: In the Flask Web UI, missing flight and hotel preferences are surfaced as clickable date/chip selectors, and search results are rendered as interactive flight and hotel cards with external booking links.
-- **Live State Inspector**: The Web UI includes a side panel showing real-time LangGraph state: Thread ID, Status, Detected Intent, Collected Slots, Missing Required Slots, Tools Executed, and Confirmed Result.
+- **Live State Inspector & SQLite Persistence**: All user profiles/preferences, conversation checkpoints, chat messages, search/weather history, and confirmed bookings are persisted in SQLite (`data/booking_agent.db` by default, configurable via `BOOKING_DB_PATH`). The Web UI includes a side panel showing real-time LangGraph state plus saved bookings and recent conversations across reloads.
 - **Deterministic Tool-Call Guard**: Wraps Gemini tool-bound calls with `_select_valid_tool_response` so that if the model fails to emit the exact expected domain tool call, a deterministic `AIMessage` tool call is constructed from the validated slots.
 
 ---
@@ -43,8 +43,7 @@ The assistant classifies every turn into one of nine `IntentType` values (`src/a
 | Intent | Display Name | Required Slots | Optional Slots | Behavior |
 | :--- | :--- | :--- | :--- | :--- |
 | `hotel_booking` | **Hotel Room** | `location`, `check_in_date`, `check_out_date`, `guests` (`1–20`), `preference` (`Low Price`, `Popular`, `Mid-Range`, `High Price`) | `room_type` (default `standard`), `selected_hotel` | Searches hotels, prompts user to select a hotel card (`select_option`), confirms, and generates a `HTL-XXXXXXXX` reservation. |
-| `clinical_appointment` | **Clinical Appointment** | `specialty_or_doctor`, `preferred_date`, `patient_name` | `time_preference` (default `any available`), `reason` | Checks open clinic slots, confirms details, and generates a `CLN-XXXXXXXX` reservation. |
-| `meeting_room` | **Meeting Room** | `date`, `start_time`, `duration_minutes` (`15–480`), `capacity` (`1–200`) | `av_equipment` (default `standard display`) | Checks room availability (`Boardroom Alpha` for >10 capacity, `Focus Room 4B` otherwise), confirms, and generates a `MTG-XXXXXXXX` reservation. |
+| `clinical_appointment` | **Clinical Appointment** | `specialty_or_doctor`, `preferred_date`, `patient_name` | `time_preference` (default `any available`), `reason` (disease/symptoms), `clinic_location` | Searches doctors, hospitals, and disease guidance with clickable links, confirms details, and generates a `CLN-XXXXXXXX` reservation. |
 | `flight_booking` | **Flight Booking** | `origin`, `destination`, `departure_date`, `cabin_class` (`Economy`, `Premium Economy`, `Business`, `First`), `preference` (`Cheapest`, `Popular`, `Fastest`, `Direct`), `passengers` (`1–9`) | `selected_flight` | Searches flights via web/provider links and returns ranked flight cards with direct booking links (`finalize_flight_search`). |
 | `weather` | **Weather Check** | `location` | `date` | Fetches live current conditions and daily forecast from Open-Meteo (`finalize_weather`). |
 
@@ -59,7 +58,7 @@ The assistant classifies every turn into one of nine `IntentType` values (`src/a
 
 ## Architecture & LangGraph Workflow
 
-The conversation graph is assembled in `build_graph()` (`src/agent/graph.py`) using `StateGraph(AgentState)` and an `InMemorySaver` checkpointer (or a custom `BaseCheckpointSaver`).
+The conversation graph is assembled in `build_graph()` (`src/agent/graph.py`) using `StateGraph(AgentState)` and a custom `SqliteCheckpointSaver` (`src/agent/db.py`) backed by `BookingDatabase` (or any custom `BaseCheckpointSaver`).
 
 ```mermaid
 flowchart TD
@@ -93,7 +92,7 @@ flowchart TD
 
     process_availability -->|hotel_booking needs selection| select_option[select_option interrupt]
     select_option --> confirm_booking[confirm_booking interrupt]
-    process_availability -->|clinical / meeting / hotel selected| confirm_booking
+    process_availability -->|clinical / hotel selected| confirm_booking
 
     confirm_booking --> parse_confirmation[parse_confirmation]
     parse_confirmation -->|confirm| prepare_booking_call[prepare_booking_call]
@@ -127,13 +126,11 @@ Defined in `src/agent/tools.py` and backed by `src/agent/services.py`:
 
 - **Availability & Search Tools (`AVAILABILITY_TOOLS`)**:
   - `check_hotel_availability`: Queries DuckDuckGo HTML (`_search_duckduckgo`) for web sources and returns ranked hotel tiers (`HTL-BUDGET`, `HTL-POPULAR`, `HTL-LUXURY`) with calculated nights, total pricing, amenities, and booking URLs (falls back to Google Travel Hotels URLs if offline/rate-limited).
-  - `find_clinical_slots`: Returns open outpatient appointment times (`09:30 AM`, `11:15 AM`, `03:00 PM`) and clinic wing info.
-  - `check_meeting_room_availability`: Checks conference room availability (`Boardroom Alpha` or `Focus Room 4B`) and equipment.
-  - `search_flights_tool`: Queries DuckDuckGo HTML for route sources and returns ranked flight options (`6E-204`, `AI-806`, `UK-951`) scaled by `cabin_class` and `passengers`, sorted by `Cheapest`, `Popular`, `Fastest`, or `Direct` (falls back to Google Flights URLs if offline).
+  - `find_clinical_slots`: Searches doctors, hospitals, and disease guidance, returning ranked options and reference links.
+  - `search_flights_tool`: Queries DuckDuckGo HTML for route sources and returns ranked flight options (`6E-204`, `AI-806`, `UK-951`) scaled by `cabin_class` and `passengers`, sorted by `Cheapest`, `Popular`, `Fastest`, or `Direct` (falls back to route-specific provider URLs if offline).
 - **Booking Tools (`BOOKING_TOOLS`)**:
   - `book_hotel_room_tool` → `HTL-XXXXXXXX`
   - `book_clinical_appointment_tool` → `CLN-XXXXXXXX`
-  - `book_meeting_room_tool` → `MTG-XXXXXXXX`
   - `book_flight_tool` → `FLT-XXXXXXXX`
 - **Utility Tools (`UTILITY_TOOLS`)**:
   - `get_weather_tool`: Calls the **Open-Meteo Geocoding API** (`geocoding-api.open-meteo.com`) and **Open-Meteo Forecast API** (`api.open-meteo.com`) to return current temperature, apparent temperature, humidity, wind speed, WMO weather condition, daily high/low, and precipitation probability, with graceful error fallback.
@@ -149,12 +146,16 @@ Implemented in `src/web/app.py`, `src/web/templates/index.html`, `src/web/static
 - `GET /` — Serves the interactive chat UI and live LangGraph state inspector.
 - `GET /api/health` — Returns `{"status": "ok"}`.
 - `POST /api/reset` — Generates and returns a fresh `{"thread_id": "web-..."}`.
-- `POST /api/chat` — Accepts `{"message": "...", "thread_id": "..."}` (auto-generates `thread_id` if omitted, or starts a fresh thread if the previous thread already reached `END`). Returns:
-  - `thread_id`, `reply`, `interrupt_type`
+- `POST /api/chat` — Accepts `{"message": "...", "thread_id": "...", "user_id": "..."}` (auto-generates `thread_id` if omitted, or starts a fresh thread if the previous thread already reached `END`). Returns:
+  - `thread_id`, `user_id`, `reply`, `interrupt_type`
   - `options` (quick-reply chips for disambiguation or confirmation)
   - `tap_controls` (interactive date/chip selectors for flights and hotels)
-  - `flights`, `hotels`, `web_sources`
+  - `flights`, `hotels`, `clinical_options`, `web_sources`
   - `intent`, `intent_display`, `slots`, `missing_slots`, `tools_used`, `booking_status`, `booking_result`
+- `GET /api/bookings` & `GET /api/bookings/<confirmation_id>` — List or fetch confirmed bookings stored in SQLite.
+- `GET /api/threads`, `GET /api/threads/<thread_id>`, & `DELETE /api/threads/<thread_id>` — List, restore (messages + checkpoints + pending interrupts), or delete conversation threads.
+- `GET /api/users/<user_id>` & `PUT /api/users/<user_id>` — Retrieve or update stored user profiles and learned preferences.
+- `GET /api/history` — List flight/hotel/clinical search and weather lookup history stored in SQLite.
 
 ---
 
@@ -175,6 +176,7 @@ Implemented in `src/web/app.py`, `src/web/templates/index.html`, `src/web/static
 │   ├── cli.py                # Interactive terminal runner
 │   ├── agent/
 │   │   ├── __init__.py
+│   │   ├── db.py             # SQLite BookingDatabase store & SqliteCheckpointSaver
 │   │   ├── graph.py          # StateGraph assembly, make_initial_state, get_pending_interrupt
 │   │   ├── llm.py            # IntentAnalyzer protocol, GeminiAnalyzer, tool-call helpers
 │   │   ├── nodes.py          # Graph nodes, tap-control builder, and conditional routers
@@ -225,6 +227,9 @@ Implemented in `src/web/app.py`, `src/web/templates/index.html`, `src/web/static
 
    # Optional: override default Gemini model (default: gemini-2.5-flash)
    GEMINI_MODEL=gemini-2.5-flash
+
+   # Optional: SQLite database path (default: data/booking_agent.db)
+   BOOKING_DB_PATH=data/booking_agent.db
    ```
    When running the Flask app, `PORT` can also be set in the environment (defaults to `5000`).
 
@@ -256,4 +261,4 @@ Run the automated test suite with `pytest`:
 .venv/bin/pytest -v
 ```
 
-All **23 tests** across `tests/test_booking_agent.py` (19 tests) and `tests/test_flask_app.py` (4 tests) use deterministic scripted `IntentAnalyzer` implementations and mocked/offline-safe tool paths, so **no Gemini API key is required** to run the test suite.
+All **28 tests** across `tests/test_booking_agent.py` (20 tests), `tests/test_flask_app.py` (5 tests), and `tests/test_sqlite_persistence.py` (3 tests) use deterministic scripted `IntentAnalyzer` implementations, isolated temporary SQLite databases, and mocked/offline-safe tool paths, so **no Gemini API key is required** to run the test suite.

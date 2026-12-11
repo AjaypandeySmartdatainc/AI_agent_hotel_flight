@@ -10,7 +10,6 @@ IntentType = Literal[
     "greeting",
     "hotel_booking",
     "clinical_appointment",
-    "meeting_room",
     "flight_booking",
     "weather",
     "cancel",

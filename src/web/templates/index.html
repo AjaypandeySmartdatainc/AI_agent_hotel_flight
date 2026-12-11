@@ -24,7 +24,7 @@
         <div id="messages" class="messages">
           <div class="message agent">
             <div class="bubble">
-              <p>Hi! I can help you book a <strong>hotel room</strong>, <strong>clinical appointment</strong>, <strong>meeting room</strong>, or <strong>flight</strong>—or check the <strong>live weather</strong>.</p>
+              <p>Hi! I can help you book a <strong>hotel room</strong>, <strong>clinical appointment</strong>, or <strong>flight</strong>—or check the <strong>live weather</strong>.</p>
               <p class="hint">Try saying <em>"hi"</em>, <em>"Book me a room"</em>, or tap <em>"Book a flight"</em> for interactive flight search.</p>
             </div>
           </div>
@@ -35,7 +35,6 @@
           <button type="button" class="chip starter-chip" data-text="I want to book a flight">Book a flight</button>
           <button type="button" class="chip starter-chip" data-text="Check the weather">Check weather</button>
           <button type="button" class="chip starter-chip" data-text="I want to book a doctor appointment">Doctor appointment</button>
-          <button type="button" class="chip starter-chip" data-text="I want to reserve a meeting room">Meeting room</button>
         </div>
 
         <div id="quickReplies" class="quick-replies hidden"></div>
@@ -95,6 +94,20 @@
           <h3>Confirmed Result</h3>
           <p id="confirmationId" class="conf-id"></p>
           <p id="confirmationSummary" class="conf-summary"></p>
+        </div>
+
+        <div class="state-card">
+          <h3>Saved Bookings</h3>
+          <div id="savedBookingsList" class="history-list">
+            <p class="empty-note">No saved bookings yet.</p>
+          </div>
+        </div>
+
+        <div class="state-card">
+          <h3>Recent Conversations</h3>
+          <div id="savedThreadsList" class="history-list">
+            <p class="empty-note">No saved threads yet.</p>
+          </div>
         </div>
       </aside>
     </main>

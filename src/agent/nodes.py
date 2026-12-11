@@ -5,9 +5,11 @@ from datetime import date, timedelta
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
+from agent.db import BookingDatabase, get_database
 from agent.llm import IntentAnalyzer
 from agent.schemas import DOMAIN_REGISTRY, SUPPORTED_INTENTS
 from agent.state import AgentState
@@ -163,6 +165,18 @@ def _format_booking_summary(
             lines.append(f"- {label.capitalize()}: {slots[field_name]}")
     if availability_info and availability_info.get("note"):
         lines.append(f"\nAvailability check: {availability_info['note']}")
+    clinical_options = (availability_info or {}).get("clinical_options") or []
+    if clinical_options:
+        lines.append("\n**Matched Doctors & Hospitals:**")
+        for opt in clinical_options:
+            lines.append(
+                f"- {opt['doctor_name']} · {opt['hospital_name']} ({opt['consultation_fee']}) — {opt['url']}"
+            )
+    disease_sources = (availability_info or {}).get("disease_sources") or []
+    if disease_sources:
+        lines.append("\n**Disease & Care Resources:**")
+        for src in disease_sources:
+            lines.append(f"- {src['title']}: {src['url']}")
     lines.append("\nReply with 'confirm' to book, tell me what to change, or 'cancel' to stop.")
     return "\n".join(lines)
 
@@ -198,10 +212,71 @@ def _append_tool_name(existing: list[str] | None, tool_name: str | None) -> list
     return updated
 
 
-def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
-    """Create all graph nodes bound to the provided IntentAnalyzer."""
+def build_nodes(
+    analyzer: IntentAnalyzer,
+    db: BookingDatabase | None = None,
+) -> dict[str, Any]:
+    """Create all graph nodes bound to the provided IntentAnalyzer and SQLite database."""
 
-    def understand_intent(state: AgentState) -> dict[str, Any]:
+    def _active_db() -> BookingDatabase:
+        return db or get_database()
+
+    def _extract_ids(config: RunnableConfig | None) -> tuple[str | None, str]:
+        configurable = (config or {}).get("configurable") or {}
+        thread_id = configurable.get("thread_id")
+        user_id = str(configurable.get("user_id") or "default").strip() or "default"
+        return (str(thread_id) if thread_id else None), user_id
+
+    def _sync_user_profile(
+        user_id: str,
+        intent: str | None,
+        slots: dict[str, Any],
+    ) -> None:
+        name = slots.get("patient_name")
+        pref_location = (
+            slots.get("location")
+            or slots.get("clinic_location")
+            or slots.get("origin")
+        )
+        pref_cabin = slots.get("cabin_class") if intent == "flight_booking" else None
+        pref_hotel = slots.get("preference") if intent == "hotel_booking" else None
+        _active_db().upsert_user(
+            user_id,
+            name=str(name).strip() if name else None,
+            preferred_location=str(pref_location).strip() if pref_location else None,
+            preferred_cabin_class=str(pref_cabin).strip() if pref_cabin else None,
+            preferred_hotel_tier=str(pref_hotel).strip() if pref_hotel else None,
+        )
+
+    def _sync_thread(
+        config: RunnableConfig | None,
+        *,
+        intent: str | None = None,
+        booking_status: str | None = None,
+        slots: dict[str, Any] | None = None,
+        missing_slots: list[str] | None = None,
+        tools_used: list[str] | None = None,
+        final_response: str | None = None,
+    ) -> tuple[str | None, str]:
+        thread_id, user_id = _extract_ids(config)
+        _sync_user_profile(user_id, intent, slots or {})
+        if thread_id:
+            _active_db().upsert_thread(
+                thread_id,
+                user_id=user_id,
+                intent=intent,
+                booking_status=booking_status,
+                slots=slots,
+                missing_slots=missing_slots,
+                tools_used=tools_used,
+                final_response=final_response,
+            )
+        return thread_id, user_id
+
+    def understand_intent(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
         prev_intent = state.get("intent")
         prev_slots = dict(state.get("slots") or {})
         analysis = analyzer.analyze(state["messages"], prev_intent, prev_slots)
@@ -239,13 +314,21 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
             updates["flight_options"] = []
             updates["hotel_options"] = []
             updates["slot_attempts"] = 0
+
+        _sync_thread(
+            config,
+            intent=new_intent,
+            booking_status=state.get("booking_status"),
+            slots=merged_slots,
+            tools_used=state.get("tools_used"),
+        )
         return updates
 
     def greet_user(state: AgentState) -> dict[str, Any]:
         greeting_msg = (
             "Hello! Nice to meet you. How can I help you today?\n"
             "I can help you book a **hotel room**, a **clinical appointment**, "
-            "a **meeting room**, or a **flight**—or check the **live weather** anywhere."
+            "or a **flight**—or check the **live weather** anywhere."
         )
         user_reply = interrupt({"type": "greeting", "question": greeting_msg})
         return {
@@ -286,7 +369,10 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
             "clarification_attempts": state.get("clarification_attempts", 0) + 1,
         }
 
-    def extract_and_validate_slots(state: AgentState) -> dict[str, Any]:
+    def extract_and_validate_slots(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
         intent = state["intent"]
         spec = DOMAIN_REGISTRY[intent]
         slots = dict(state.get("slots") or {})
@@ -331,6 +417,14 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
                 + [f for f in missing if f not in errors and f not in ordered_req]
             )
 
+        _sync_thread(
+            config,
+            intent=intent,
+            booking_status=state.get("booking_status"),
+            slots=slots,
+            missing_slots=missing,
+            tools_used=state.get("tools_used"),
+        )
         return {
             "slots": slots,
             "missing_slots": missing,
@@ -396,13 +490,35 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
         tool_call_msg = analyzer.plan_utility_call(state["intent"], state["slots"])
         return {"messages": [tool_call_msg]}
 
-    def finalize_weather(state: AgentState) -> dict[str, Any]:
+    def finalize_weather(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
         tool_name, result = _parse_latest_tool_result(state["messages"])
         summary = result.get("summary") or "Weather check completed."
+        tools_used = _append_tool_name(state.get("tools_used"), tool_name)
+        slots = dict(state.get("slots") or {})
+        thread_id, user_id = _sync_thread(
+            config,
+            intent=state.get("intent"),
+            booking_status="completed",
+            slots=slots,
+            missing_slots=[],
+            tools_used=tools_used,
+            final_response=summary,
+        )
+        _active_db().save_search_history(
+            domain="weather",
+            query=slots,
+            result_summary=summary,
+            result=result,
+            thread_id=thread_id,
+            user_id=user_id,
+        )
         return {
             "booking_status": "completed",
             "booking_result": result,
-            "tools_used": _append_tool_name(state.get("tools_used"), tool_name),
+            "tools_used": tools_used,
             "final_response": summary,
             "messages": [AIMessage(content=summary)],
         }
@@ -413,18 +529,42 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
         )
         return {"messages": [tool_call_msg]}
 
-    def process_availability(state: AgentState) -> dict[str, Any]:
+    def process_availability(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
         tool_name, availability = _parse_latest_tool_result(state["messages"])
         flights = availability.get("flights") or []
         hotels = availability.get("hotels") or []
+        tools_used = _append_tool_name(state.get("tools_used"), tool_name)
+        slots = dict(state.get("slots") or {})
+        thread_id, user_id = _sync_thread(
+            config,
+            intent=state.get("intent"),
+            booking_status=state.get("booking_status"),
+            slots=slots,
+            missing_slots=[],
+            tools_used=tools_used,
+        )
+        _active_db().save_search_history(
+            domain=str(state.get("intent") or tool_name or "search"),
+            query=slots,
+            result_summary=str(availability.get("note") or f"Executed {tool_name}"),
+            result=availability,
+            thread_id=thread_id,
+            user_id=user_id,
+        )
         return {
             "availability_info": availability,
             "flight_options": flights,
             "hotel_options": hotels,
-            "tools_used": _append_tool_name(state.get("tools_used"), tool_name),
+            "tools_used": tools_used,
         }
 
-    def finalize_flight_search(state: AgentState) -> dict[str, Any]:
+    def finalize_flight_search(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
         flights = state.get("flight_options") or []
         slots = dict(state.get("slots") or {})
         availability = state.get("availability_info") or {}
@@ -437,6 +577,15 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
             f"**{origin_label}** to **{dest_label}** on "
             f"**{slots.get('departure_date')}** (sorted by **{slots.get('preference', 'Cheapest')}**). "
             "Fares shown are estimates—click any flight card below to view live availability and book on that provider's site."
+        )
+        _sync_thread(
+            config,
+            intent=state.get("intent"),
+            booking_status="completed",
+            slots=slots,
+            missing_slots=[],
+            tools_used=state.get("tools_used"),
+            final_response=summary,
         )
         return {
             "booking_status": "completed",
@@ -549,15 +698,16 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
     def confirm_booking(state: AgentState) -> dict[str, Any]:
         intent = state["intent"]
         slots = dict(state.get("slots") or {})
-        summary = _format_booking_summary(
-            intent, slots, state.get("availability_info")
-        )
+        availability = state.get("availability_info") or {}
+        summary = _format_booking_summary(intent, slots, availability)
         reply = interrupt(
             {
                 "type": "confirmation",
                 "intent": intent,
                 "slots": slots,
-                "availability_info": state.get("availability_info"),
+                "availability_info": availability or None,
+                "clinical_options": availability.get("clinical_options") or [],
+                "web_sources": availability.get("web_sources") or [],
                 "question": summary,
             }
         )
@@ -600,30 +750,77 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
         tool_call_msg = analyzer.plan_booking_call(state["intent"], state["slots"])
         return {"messages": [tool_call_msg]}
 
-    def finalize_booking(state: AgentState) -> dict[str, Any]:
+    def finalize_booking(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
         tool_name, result = _parse_latest_tool_result(state["messages"])
+        availability = state.get("availability_info") or {}
+        if availability.get("clinical_options"):
+            result = {
+                **result,
+                "clinical_options": availability["clinical_options"],
+                "web_sources": availability.get("web_sources") or [],
+            }
         summary = result.get("summary") or "Booking confirmed."
+        tools_used = _append_tool_name(state.get("tools_used"), tool_name)
+        slots = dict(state.get("slots") or {})
+        thread_id, user_id = _sync_thread(
+            config,
+            intent=state.get("intent"),
+            booking_status="completed",
+            slots=slots,
+            missing_slots=[],
+            tools_used=tools_used,
+            final_response=summary,
+        )
+        if confirmation_id := result.get("confirmation_id"):
+            _active_db().save_booking(
+                confirmation_id=str(confirmation_id),
+                domain=str(result.get("domain") or state.get("intent") or "Booking"),
+                status=str(result.get("status") or "confirmed"),
+                details=result.get("details") or slots,
+                summary=summary,
+                intent=state.get("intent"),
+                thread_id=thread_id,
+                user_id=user_id,
+            )
         return {
             "booking_status": "completed",
             "booking_result": result,
-            "tools_used": _append_tool_name(state.get("tools_used"), tool_name),
+            "tools_used": tools_used,
             "final_response": summary,
             "messages": [AIMessage(content=summary)],
         }
 
-    def cancel_booking(state: AgentState) -> dict[str, Any]:
+    def cancel_booking(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
         msg = "No problem—your booking request has been cancelled."
+        _sync_thread(
+            config,
+            intent=state.get("intent"),
+            booking_status="cancelled",
+            slots=state.get("slots") or {},
+            missing_slots=state.get("missing_slots") or [],
+            tools_used=state.get("tools_used"),
+            final_response=msg,
+        )
         return {
             "booking_status": "cancelled",
             "final_response": msg,
             "messages": [AIMessage(content=msg)],
         }
 
-    def fallback_response(state: AgentState) -> dict[str, Any]:
+    def fallback_response(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
         if state.get("intent") == "out_of_scope":
             msg = (
                 "I specialize in booking **hotel rooms**, **clinical appointments**, "
-                "**meeting rooms**, and **flights**—as well as checking **live weather**. "
+                "and **flights**—as well as checking **live weather**. "
                 "Let me know if you'd like help with any of those!"
             )
         elif state.get("slot_attempts", 0) >= MAX_SLOT_ATTEMPTS:
@@ -635,8 +832,17 @@ def build_nodes(analyzer: IntentAnalyzer) -> dict[str, Any]:
             msg = (
                 "I'm still unsure which type of booking you need. "
                 "Please start over and specify whether you'd like a hotel room, "
-                "clinical appointment, meeting room, or flight."
+                "clinical appointment, or flight."
             )
+        _sync_thread(
+            config,
+            intent=state.get("intent"),
+            booking_status="cancelled",
+            slots=state.get("slots") or {},
+            missing_slots=state.get("missing_slots") or [],
+            tools_used=state.get("tools_used"),
+            final_response=msg,
+        )
         return {
             "booking_status": "cancelled",
             "final_response": msg,

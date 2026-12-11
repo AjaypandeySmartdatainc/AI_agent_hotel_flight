@@ -8,8 +8,8 @@ from agent.services import (
     book_clinical_appointment,
     book_flight,
     book_hotel_room,
-    book_meeting_room,
     fetch_weather,
+    search_web_clinical_options,
     search_web_flights,
     search_web_hotels,
 )
@@ -37,37 +37,18 @@ def check_hotel_availability(
 def find_clinical_slots(
     specialty_or_doctor: str,
     preferred_date: str,
+    reason: Optional[str] = None,
+    clinic_location: Optional[str] = None,
+    time_preference: str = "any available",
 ) -> dict:
-    """Find open clinical appointment time slots for a doctor or medical specialty."""
-    return {
-        "available": True,
-        "specialty_or_doctor": specialty_or_doctor,
-        "preferred_date": preferred_date,
-        "open_slots": ["09:30 AM", "11:15 AM", "03:00 PM"],
-        "clinic_wing": "Outpatient Building B, Floor 2",
-        "note": f"Open slots found with {specialty_or_doctor} on {preferred_date}.",
-    }
-
-
-@tool
-def check_meeting_room_availability(
-    date: str,
-    start_time: str,
-    duration_minutes: int,
-    capacity: int,
-) -> dict:
-    """Check conference or meeting room availability for the requested time and capacity."""
-    room_name = "Boardroom Alpha" if capacity > 10 else "Focus Room 4B"
-    return {
-        "available": True,
-        "room_name": room_name,
-        "date": date,
-        "start_time": start_time,
-        "duration_minutes": duration_minutes,
-        "capacity": capacity,
-        "equipment": ["4K Display", "Video Conferencing", "Whiteboard"],
-        "note": f"{room_name} is available on {date} at {start_time}.",
-    }
+    """Search the web for doctors, hospitals, and disease information, and return ranked options with links."""
+    return search_web_clinical_options(
+        specialty_or_doctor=specialty_or_doctor,
+        preferred_date=preferred_date,
+        reason=reason,
+        location=clinic_location,
+        time_preference=time_preference,
+    )
 
 
 @tool
@@ -127,6 +108,7 @@ def book_clinical_appointment_tool(
     patient_name: str,
     time_preference: str = "any available",
     reason: Optional[str] = None,
+    clinic_location: Optional[str] = None,
 ) -> dict:
     """Book a clinical appointment with a doctor or medical specialty."""
     return book_clinical_appointment(
@@ -136,26 +118,7 @@ def book_clinical_appointment_tool(
             "patient_name": patient_name,
             "time_preference": time_preference,
             "reason": reason,
-        }
-    )
-
-
-@tool
-def book_meeting_room_tool(
-    date: str,
-    start_time: str,
-    duration_minutes: int,
-    capacity: int,
-    av_equipment: str = "standard display",
-) -> dict:
-    """Reserve a meeting or conference room for a team session."""
-    return book_meeting_room(
-        {
-            "date": date,
-            "start_time": start_time,
-            "duration_minutes": duration_minutes,
-            "capacity": capacity,
-            "av_equipment": av_equipment,
+            "clinic_location": clinic_location,
         }
     )
 
@@ -187,14 +150,12 @@ def book_flight_tool(
 AVAILABILITY_TOOLS = [
     check_hotel_availability,
     find_clinical_slots,
-    check_meeting_room_availability,
     search_flights_tool,
 ]
 
 BOOKING_TOOLS = [
     book_hotel_room_tool,
     book_clinical_appointment_tool,
-    book_meeting_room_tool,
     book_flight_tool,
 ]
 

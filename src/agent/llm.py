@@ -24,11 +24,7 @@ AVAILABILITY_TOOL_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "clinical_appointment": (
         "find_clinical_slots",
-        ("specialty_or_doctor", "preferred_date"),
-    ),
-    "meeting_room": (
-        "check_meeting_room_availability",
-        ("date", "start_time", "duration_minutes", "capacity"),
+        ("specialty_or_doctor", "preferred_date", "reason", "clinic_location", "time_preference"),
     ),
     "flight_booking": (
         "search_flights_tool",
@@ -51,11 +47,7 @@ BOOKING_TOOL_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "clinical_appointment": (
         "book_clinical_appointment_tool",
-        ("specialty_or_doctor", "preferred_date", "patient_name", "time_preference", "reason"),
-    ),
-    "meeting_room": (
-        "book_meeting_room_tool",
-        ("date", "start_time", "duration_minutes", "capacity", "av_equipment"),
+        ("specialty_or_doctor", "preferred_date", "patient_name", "time_preference", "reason", "clinic_location"),
     ),
     "flight_booking": (
         "book_flight_tool",

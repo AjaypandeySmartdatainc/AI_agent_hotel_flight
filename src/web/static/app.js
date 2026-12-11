@@ -15,8 +15,45 @@ const toolsUsedEl = document.getElementById("toolsUsed");
 const bookingResultCard = document.getElementById("bookingResultCard");
 const confirmationIdEl = document.getElementById("confirmationId");
 const confirmationSummaryEl = document.getElementById("confirmationSummary");
+const savedBookingsList = document.getElementById("savedBookingsList");
+const savedThreadsList = document.getElementById("savedThreadsList");
 
-let currentThreadId = null;
+function getOrCreateUserId() {
+  try {
+    let uid = localStorage.getItem("booking_agent_user_id");
+    if (!uid) {
+      uid = "user-" + Math.random().toString(36).slice(2, 10);
+      localStorage.setItem("booking_agent_user_id", uid);
+    }
+    return uid;
+  } catch {
+    return "default";
+  }
+}
+
+function getSavedThreadId() {
+  try {
+    return localStorage.getItem("booking_agent_thread_id") || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveThreadId(threadId) {
+  currentThreadId = threadId;
+  try {
+    if (threadId) {
+      localStorage.setItem("booking_agent_thread_id", threadId);
+    } else {
+      localStorage.removeItem("booking_agent_thread_id");
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
+const currentUserId = getOrCreateUserId();
+let currentThreadId = getSavedThreadId();
 
 function renderFormattedText(container, text) {
   const parts = String(text).split(/(\*\*[\s\S]+?\*\*)/g);
@@ -247,6 +284,61 @@ function renderHotelCards(wrapper, hotels, webSources) {
   messagesEl.scrollTop = messagesEl.scrollHeight;
 }
 
+function renderClinicalCards(wrapper, clinicalOptions, webSources) {
+  if (!clinicalOptions || clinicalOptions.length === 0) return;
+
+  const list = document.createElement("div");
+  list.className = "flight-list";
+
+  clinicalOptions.forEach((doc) => {
+    const hasSafeUrl =
+      doc.url && (doc.url.startsWith("https://") || doc.url.startsWith("http://"));
+    const card = document.createElement(hasSafeUrl ? "a" : "div");
+    card.className = "flight-card";
+    if (hasSafeUrl) {
+      card.href = doc.url;
+      card.target = "_blank";
+      card.rel = "noopener noreferrer";
+    }
+
+    const header = document.createElement("div");
+    header.className = "flight-header";
+
+    const title = document.createElement("span");
+    title.className = "flight-title";
+    title.textContent = `${doc.doctor_name} · ${doc.hospital_name}`;
+
+    const fee = document.createElement("span");
+    fee.className = "flight-price";
+    fee.textContent = `${doc.consultation_fee} · ★ ${doc.rating}`;
+
+    header.appendChild(title);
+    header.appendChild(fee);
+
+    const meta = document.createElement("div");
+    meta.className = "flight-meta";
+
+    const info = document.createElement("span");
+    const slotsText = (doc.available_slots || []).join(", ");
+    info.textContent = `For ${doc.disease_focus} · Slots: ${slotsText}`;
+
+    const tag = document.createElement("span");
+    tag.className = "flight-tag";
+    tag.textContent = `${doc.tag} · View on ${doc.source_name || "Site"} ↗`;
+
+    meta.appendChild(info);
+    meta.appendChild(tag);
+
+    card.appendChild(header);
+    card.appendChild(meta);
+    list.appendChild(card);
+  });
+
+  wrapper.appendChild(list);
+  renderWebSources(wrapper, webSources);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
 function renderFlightCards(wrapper, flights, webSources) {
   if (!flights || flights.length === 0) return;
 
@@ -295,6 +387,61 @@ function renderFlightCards(wrapper, flights, webSources) {
     card.appendChild(header);
     card.appendChild(meta);
 
+    list.appendChild(card);
+  });
+
+  wrapper.appendChild(list);
+  renderWebSources(wrapper, webSources);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function renderClinicalCards(wrapper, clinicalOptions, webSources) {
+  if (!clinicalOptions || clinicalOptions.length === 0) return;
+
+  const list = document.createElement("div");
+  list.className = "flight-list";
+
+  clinicalOptions.forEach((doc) => {
+    const hasSafeUrl =
+      doc.url && (doc.url.startsWith("https://") || doc.url.startsWith("http://"));
+    const card = document.createElement(hasSafeUrl ? "a" : "div");
+    card.className = "flight-card";
+    if (hasSafeUrl) {
+      card.href = doc.url;
+      card.target = "_blank";
+      card.rel = "noopener noreferrer";
+    }
+
+    const header = document.createElement("div");
+    header.className = "flight-header";
+
+    const title = document.createElement("span");
+    title.className = "flight-title";
+    title.textContent = `${doc.doctor_name} · ${doc.hospital_name}`;
+
+    const fee = document.createElement("span");
+    fee.className = "flight-price";
+    fee.textContent = `${doc.consultation_fee} · ★ ${doc.rating}`;
+
+    header.appendChild(title);
+    header.appendChild(fee);
+
+    const meta = document.createElement("div");
+    meta.className = "flight-meta";
+
+    const info = document.createElement("span");
+    const slotsText = (doc.available_slots || []).join(", ");
+    info.textContent = `For ${doc.disease_focus} · Slots: ${slotsText}`;
+
+    const tag = document.createElement("span");
+    tag.className = "flight-tag";
+    tag.textContent = `${doc.tag} · View on ${doc.source_name || "Site"} ↗`;
+
+    meta.appendChild(info);
+    meta.appendChild(tag);
+
+    card.appendChild(header);
+    card.appendChild(meta);
     list.appendChild(card);
   });
 
@@ -417,6 +564,7 @@ async function sendMessage(text) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         thread_id: currentThreadId,
+        user_id: currentUserId,
         message: trimmed,
       }),
     });
@@ -428,13 +576,15 @@ async function sendMessage(text) {
       return;
     }
 
-    currentThreadId = data.thread_id;
+    saveThreadId(data.thread_id);
     const msgWrapper = appendMessage("agent", data.reply);
     renderTapControls(msgWrapper, data.tap_controls || [], data.intent);
     renderFlightCards(msgWrapper, data.flights || [], data.web_sources || []);
     renderHotelCards(msgWrapper, data.hotels || [], data.web_sources || []);
+    renderClinicalCards(msgWrapper, data.clinical_options || [], data.web_sources || []);
     renderQuickReplies(data.options || []);
     updateInspector(data);
+    refreshSidebarHistory();
   } catch (err) {
     loadingBubble.remove();
     appendMessage("agent error", `Network error: ${err.message}`);
@@ -454,9 +604,13 @@ document.querySelectorAll(".starter-chip").forEach((btn) => {
 });
 
 resetBtn.addEventListener("click", async () => {
-  const resp = await fetch("/api/reset", { method: "POST" });
+  const resp = await fetch("/api/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: currentUserId }),
+  });
   const data = await resp.json();
-  currentThreadId = data.thread_id;
+  saveThreadId(data.thread_id);
 
   messagesEl.innerHTML = "";
   appendMessage(
@@ -474,4 +628,130 @@ resetBtn.addEventListener("click", async () => {
     tools_used: [],
     booking_result: null,
   });
+  refreshSidebarHistory();
 });
+
+async function refreshSidebarHistory() {
+  if (!savedBookingsList || !savedThreadsList) return;
+  try {
+    const [bookingsResp, threadsResp] = await Promise.all([
+      fetch(`/api/bookings?user_id=${encodeURIComponent(currentUserId)}&limit=10`),
+      fetch(`/api/threads?user_id=${encodeURIComponent(currentUserId)}&limit=10`),
+    ]);
+    if (bookingsResp.ok) {
+      const { bookings = [] } = await bookingsResp.json();
+      savedBookingsList.innerHTML = "";
+      if (bookings.length === 0) {
+        const note = document.createElement("p");
+        note.className = "empty-note";
+        note.textContent = "No saved bookings yet.";
+        savedBookingsList.appendChild(note);
+      } else {
+        bookings.forEach((b) => {
+          const item = document.createElement("div");
+          item.className = "history-item";
+          const head = document.createElement("div");
+          head.className = "history-item-head";
+          const dom = document.createElement("span");
+          dom.textContent = b.domain;
+          const cid = document.createElement("span");
+          cid.className = "history-item-id";
+          cid.textContent = b.confirmation_id;
+          head.appendChild(dom);
+          head.appendChild(cid);
+          const sub = document.createElement("div");
+          sub.className = "history-item-sub";
+          sub.textContent = b.summary;
+          item.appendChild(head);
+          item.appendChild(sub);
+          savedBookingsList.appendChild(item);
+        });
+      }
+    }
+
+    if (threadsResp.ok) {
+      const { threads = [] } = await threadsResp.json();
+      savedThreadsList.innerHTML = "";
+      if (threads.length === 0) {
+        const note = document.createElement("p");
+        note.className = "empty-note";
+        note.textContent = "No saved threads yet.";
+        savedThreadsList.appendChild(note);
+      } else {
+        threads.forEach((t) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "history-item clickable";
+          const head = document.createElement("div");
+          head.className = "history-item-head";
+          const title = document.createElement("span");
+          title.textContent = t.intent ? t.intent.replace(/_/g, " ") : "conversation";
+          const st = document.createElement("span");
+          st.className = "history-item-id";
+          st.textContent = t.booking_status || "active";
+          head.appendChild(title);
+          head.appendChild(st);
+          const sub = document.createElement("div");
+          sub.className = "history-item-sub";
+          sub.textContent = `${t.thread_id} · ${(t.last_message || "").slice(0, 60)}`;
+          btn.appendChild(head);
+          btn.appendChild(sub);
+          btn.addEventListener("click", () => loadThread(t.thread_id));
+          savedThreadsList.appendChild(btn);
+        });
+      }
+    }
+  } catch {
+    // Non-fatal UI refresh error
+  }
+}
+
+async function loadThread(threadId) {
+  if (!threadId) return;
+  try {
+    const resp = await fetch(`/api/threads/${encodeURIComponent(threadId)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const thread = data.thread;
+    const msgs = data.messages || [];
+    if (msgs.length === 0) return;
+
+    saveThreadId(thread.thread_id);
+    messagesEl.innerHTML = "";
+    starterPromptsEl.classList.add("hidden");
+
+    let lastWrapper = null;
+    msgs.forEach((m, idx) => {
+      const w = appendMessage(m.role === "user" ? "user" : "agent", m.content);
+      if (m.role !== "user" && idx === msgs.length - 1) {
+        lastWrapper = w;
+        const meta = m.metadata || {};
+        renderTapControls(w, meta.tap_controls || [], meta.intent || thread.intent);
+        renderFlightCards(w, meta.flights || [], meta.web_sources || []);
+        renderHotelCards(w, meta.hotels || [], meta.web_sources || []);
+        renderClinicalCards(w, meta.clinical_options || [], meta.web_sources || []);
+      }
+    });
+    renderQuickReplies(data.options || []);
+    const latestBooking = (data.bookings || [])[0] || null;
+    updateInspector({
+      thread_id: thread.thread_id,
+      booking_status: thread.booking_status,
+      intent: thread.intent,
+      intent_display: thread.intent_display,
+      slots: thread.slots || {},
+      missing_slots: thread.missing_slots || [],
+      tools_used: thread.tools_used || [],
+      booking_result: latestBooking,
+    });
+  } catch {
+    // Ignore restore failure
+  }
+}
+
+(async () => {
+  if (currentThreadId) {
+    await loadThread(currentThreadId);
+  }
+  await refreshSidebarHistory();
+})();

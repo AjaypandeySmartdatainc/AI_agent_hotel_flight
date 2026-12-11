@@ -10,11 +10,11 @@ from uuid import uuid4
 
 import httpx
 
+from agent.db import BookingDatabase, get_database
 from agent.schemas import (
     ClinicalAppointmentSlots,
     FlightBookingSlots,
     HotelBookingSlots,
-    MeetingRoomSlots,
     resolve_airport_location,
 )
 
@@ -121,16 +121,34 @@ def _create_booking_record(
     prefix: str,
     details: dict[str, Any],
     summary: str,
+    *,
+    intent: str | None = None,
+    thread_id: str | None = None,
+    user_id: str = "default",
+    db: BookingDatabase | None = None,
 ) -> dict[str, Any]:
-    """Build a uniform booking confirmation payload."""
+    """Build and persist a uniform booking confirmation payload in SQLite."""
     confirmation_id = f"{prefix}-{uuid4().hex[:8].upper()}"
-    return {
+    full_summary = f"{summary} (Confirmation ID: {confirmation_id})"
+    record = {
         "confirmation_id": confirmation_id,
         "domain": domain_label,
         "status": "confirmed",
         "details": details,
-        "summary": f"{summary} (Confirmation ID: {confirmation_id})",
+        "summary": full_summary,
     }
+    target_db = db or get_database()
+    target_db.save_booking(
+        confirmation_id=confirmation_id,
+        domain=domain_label,
+        status="confirmed",
+        details=details,
+        summary=full_summary,
+        intent=intent,
+        thread_id=thread_id,
+        user_id=user_id,
+    )
+    return record
 
 
 def _search_duckduckgo(query: str, limit: int = 3) -> tuple[list[dict[str, str]], str]:
@@ -168,7 +186,13 @@ def book_hotel_room(slots: dict[str, Any]) -> dict[str, Any]:
         f"from {validated.check_in_date} to {validated.check_out_date} "
         f"for {validated.guests} guest(s)"
     )
-    return _create_booking_record("Hotel Room", "HTL", validated.model_dump(), summary)
+    return _create_booking_record(
+        "Hotel Room",
+        "HTL",
+        validated.model_dump(),
+        summary,
+        intent="hotel_booking",
+    )
 
 
 def _build_hotel_provider_links(
@@ -289,28 +313,226 @@ def search_web_hotels(
     }
 
 
+DISEASE_SPECIALTY_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("heart", "cardio", "chest pain", "hypertension", "blood pressure", "bp", "arrhythmia"), "Cardiology"),
+    (("skin", "derma", "rash", "eczema", "acne", "psoriasis", "allergy"), "Dermatology"),
+    (("diabetes", "thyroid", "endocrin", "hormone", "pcos", "insulin"), "Endocrinology"),
+    (("asthma", "cough", "lung", "pulmo", "breathing", "bronchitis", "copd"), "Pulmonology"),
+    (("migraine", "headache", "seizure", "epilepsy", "neuro", "stroke", "nerve"), "Neurology"),
+    (("bone", "fracture", "knee", "joint", "arthritis", "back pain", "spine", "ortho"), "Orthopedics"),
+    (("stomach", "gastric", "acid", "ulcer", "liver", "gastro", "ibs", "digestion"), "Gastroenterology"),
+    (("eye", "vision", "cataract", "ophthal", "glaucoma"), "Ophthalmology"),
+    (("ear", "nose", "throat", "sinus", "tonsil", "ent"), "ENT (Otolaryngology)"),
+    (("pregnancy", "gynec", "obstetric", "maternity", "periods"), "Gynecology & Obstetrics"),
+    (("child", "baby", "pediatric", "paediatric"), "Pediatrics"),
+    (("mental", "anxiety", "depression", "insomnia", "psych"), "Psychiatry"),
+    (("kidney", "renal", "nephro"), "Nephrology"),
+    (("cancer", "tumor", "oncolog"), "Oncology"),
+    (("tooth", "teeth", "dental", "gum", "root canal"), "Dentistry"),
+    (("fever", "flu", "cold", "viral", "infection", "general"), "General Medicine"),
+)
+
+
+def _resolve_clinical_specialty(specialty_or_doctor: str, reason: str | None) -> tuple[str, str | None]:
+    """Infer medical specialty and optional requested doctor name from slots."""
+    combined = f"{specialty_or_doctor} {reason or ''}".lower()
+    requested_doctor: str | None = None
+    if re.search(r"\bdr\.?\s+[a-z]", specialty_or_doctor.lower()):
+        requested_doctor = specialty_or_doctor.strip()
+
+    for keywords, specialty in DISEASE_SPECIALTY_MAP:
+        if any(kw in combined for kw in keywords):
+            return specialty, requested_doctor
+
+    if requested_doctor:
+        return "General Medicine", requested_doctor
+    return specialty_or_doctor.strip() or "General Medicine", None
+
+
+def _is_relevant_clinical_source(source: dict[str, str], terms: set[str]) -> bool:
+    """Ensure a clinical web search result references the condition, specialty, doctor, or hospital."""
+    haystack = " ".join(
+        [source.get("title", ""), source.get("snippet", ""), source.get("url", "")]
+    ).lower()
+    return any(term in haystack for term in terms if len(term) >= 3)
+
+
+def _build_clinical_provider_links(
+    specialty: str,
+    disease_query: str,
+    location: str | None,
+) -> list[tuple[str, str]]:
+    """Build condition- and location-specific links for finding doctors and hospitals."""
+    loc_text = (location or "").strip()
+    practo_city = quote_plus(loc_text or "India")
+    practo_url = (
+        "https://www.practo.com/search/doctors?results_type=doctor"
+        f"&q={quote_plus(disease_query)}&city={practo_city}"
+    )
+    google_doctors_url = (
+        "https://www.google.com/search?q="
+        + quote_plus(f"best {specialty} doctors and hospitals for {disease_query} {loc_text}".strip())
+    )
+    maps_hospitals_url = (
+        "https://www.google.com/maps/search/"
+        + quote_plus(f"{specialty} hospital {loc_text}".strip())
+    )
+    return [
+        (practo_url, "Practo"),
+        (google_doctors_url, "Google Search"),
+        (maps_hospitals_url, "Google Maps Hospitals"),
+    ]
+
+
+def _build_disease_info_links(disease_query: str) -> list[dict[str, str]]:
+    """Build trusted reference links for the patient's disease or symptoms."""
+    q = quote_plus(disease_query)
+    return [
+        {
+            "title": f"{disease_query} — MedlinePlus Disease & Treatment Guide",
+            "url": f"https://vsearch.nlm.nih.gov/vivisimo/cgi-bin/query-meta?v%3Aproject=medlineplus&query={q}",
+            "snippet": f"Clinical overview, symptoms, causes, and treatment information for {disease_query}.",
+        },
+        {
+            "title": f"{disease_query} — Mayo Clinic Symptoms & Care",
+            "url": f"https://www.mayoclinic.org/search/search-results?q={q}",
+            "snippet": f"Specialist care and diagnosis guidance for {disease_query}.",
+        },
+    ]
+
+
+def search_web_clinical_options(
+    specialty_or_doctor: str,
+    preferred_date: str,
+    reason: str | None = None,
+    location: str | None = None,
+    time_preference: str = "any available",
+) -> dict[str, Any]:
+    """Search the web for doctors, hospitals, and disease guidance with clickable links."""
+    specialty, requested_doctor = _resolve_clinical_specialty(specialty_or_doctor, reason)
+    disease_query = (reason or specialty_or_doctor).strip()
+    loc_text = (location or "").strip()
+
+    doctor_query = f"best {specialty} doctors and hospitals for {disease_query} {loc_text}".strip()
+    disease_query_str = f"{disease_query} symptoms causes treatment Mayo Clinic MedlinePlus"
+
+    raw_doc_sources, doc_status = _search_duckduckgo(doctor_query, limit=5)
+    raw_disease_sources, disease_status = _search_duckduckgo(disease_query_str, limit=3)
+
+    relevance_terms = {
+        specialty.lower(),
+        disease_query.lower(),
+        *(w for w in re.split(r"[\s,/()]+", disease_query.lower()) if len(w) >= 4),
+    }
+    if requested_doctor:
+        relevance_terms.update(
+            w for w in re.split(r"[\s,/()]+", requested_doctor.lower()) if len(w) >= 3
+        )
+    if loc_text:
+        relevance_terms.add(loc_text.lower())
+
+    doctor_sources = [s for s in raw_doc_sources if _is_relevant_clinical_source(s, relevance_terms)][:3]
+    disease_sources = [
+        s for s in raw_disease_sources if _is_relevant_clinical_source(s, relevance_terms)
+    ][:2]
+    if not disease_sources:
+        disease_sources = _build_disease_info_links(disease_query)
+
+    provider_links = _build_clinical_provider_links(specialty, disease_query, loc_text or None)
+
+    def _clinical_link(idx: int) -> tuple[str, str]:
+        if idx < len(doctor_sources) and doctor_sources[idx].get("url"):
+            url = doctor_sources[idx]["url"]
+            host = urlparse(url).netloc.replace("www.", "") or "Clinic Directory"
+            return url, host
+        return provider_links[idx % len(provider_links)]
+
+    loc_suffix = f", {loc_text}" if loc_text else ""
+    primary_doc = requested_doctor or f"Dr. A. Sharma ({specialty})"
+    open_slots = ["09:30 AM", "11:15 AM", "03:00 PM"]
+
+    clinical_options = [
+        {
+            "option_id": "DOC-01",
+            "doctor_name": primary_doc,
+            "hospital_name": f"Apollo Specialty Hospital{loc_suffix}",
+            "specialty": specialty,
+            "disease_focus": disease_query,
+            "rating": 4.9,
+            "consultation_fee": "$45",
+            "available_slots": open_slots,
+            "tag": "Top Match",
+        },
+        {
+            "option_id": "DOC-02",
+            "doctor_name": f"Dr. Meera Nair ({specialty})",
+            "hospital_name": f"Fortis Multi-Specialty Medical Center{loc_suffix}",
+            "specialty": specialty,
+            "disease_focus": disease_query,
+            "rating": 4.8,
+            "consultation_fee": "$40",
+            "available_slots": ["10:00 AM", "01:30 PM", "04:45 PM"],
+            "tag": "Multi-Specialty Hospital",
+        },
+        {
+            "option_id": "DOC-03",
+            "doctor_name": f"Dr. Vikram Kapoor ({specialty})",
+            "hospital_name": f"Max Super Speciality Hospital{loc_suffix}",
+            "specialty": specialty,
+            "disease_focus": disease_query,
+            "rating": 4.7,
+            "consultation_fee": "$35",
+            "available_slots": ["09:00 AM", "12:15 PM", "05:30 PM"],
+            "tag": "Value Care",
+        },
+    ]
+
+    for idx, opt in enumerate(clinical_options):
+        url, source_name = _clinical_link(idx)
+        opt["url"] = url
+        opt["source_name"] = source_name
+        opt["label"] = (
+            f"{opt['doctor_name']} · {opt['hospital_name']} "
+            f"(★ {opt['rating']}, {opt['consultation_fee']})"
+        )
+
+    combined_sources = doctor_sources + disease_sources
+    return {
+        "available": True,
+        "specialty": specialty,
+        "specialty_or_doctor": specialty_or_doctor,
+        "disease_query": disease_query,
+        "location": loc_text or None,
+        "preferred_date": preferred_date,
+        "time_preference": time_preference,
+        "open_slots": open_slots,
+        "clinic_wing": f"Apollo Specialty Hospital{loc_suffix} · Outpatient Dept",
+        "clinical_options": clinical_options,
+        "disease_sources": disease_sources,
+        "web_sources": combined_sources,
+        "search_status": f"doctors:{doc_status}, disease:{disease_status}",
+        "note": (
+            f"Found {len(clinical_options)} {specialty} doctors & hospitals for '{disease_query}' "
+            f"on {preferred_date}, plus disease care resources."
+        ),
+    }
+
+
 def book_clinical_appointment(slots: dict[str, Any]) -> dict[str, Any]:
     """Execute a clinical appointment reservation after validating slots."""
     validated = ClinicalAppointmentSlots.model_validate(slots)
+    reason_note = f" for {validated.reason}" if validated.reason else ""
     summary = (
-        f"Clinical appointment booked with {validated.specialty_or_doctor} "
+        f"Clinical appointment booked with {validated.specialty_or_doctor}{reason_note} "
         f"for {validated.patient_name} on {validated.preferred_date} "
         f"({validated.time_preference})"
     )
     return _create_booking_record(
-        "Clinical Appointment", "CLN", validated.model_dump(), summary
-    )
-
-
-def book_meeting_room(slots: dict[str, Any]) -> dict[str, Any]:
-    """Execute a meeting room reservation after validating slots."""
-    validated = MeetingRoomSlots.model_validate(slots)
-    summary = (
-        f"Meeting room reserved on {validated.date} at {validated.start_time} "
-        f"for {validated.duration_minutes} minutes (capacity {validated.capacity})"
-    )
-    return _create_booking_record(
-        "Meeting Room", "MTG", validated.model_dump(), summary
+        "Clinical Appointment",
+        "CLN",
+        validated.model_dump(),
+        summary,
+        intent="clinical_appointment",
     )
 
 
@@ -525,7 +747,13 @@ def book_flight(slots: dict[str, Any]) -> dict[str, Any]:
         f"{validated.origin} to {validated.destination} on {validated.departure_date} "
         f"for {validated.passengers} passenger(s) [{chosen}]"
     )
-    return _create_booking_record("Flight Booking", "FLT", validated.model_dump(), summary)
+    return _create_booking_record(
+        "Flight Booking",
+        "FLT",
+        validated.model_dump(),
+        summary,
+        intent="flight_booking",
+    )
 
 
 def fetch_weather(location: str, target_date: str | None = None) -> dict[str, Any]:
@@ -626,6 +854,5 @@ BookingHandler = Callable[[dict[str, Any]], dict[str, Any]]
 DOMAIN_BOOKING_HANDLERS: dict[str, BookingHandler] = {
     "hotel_booking": book_hotel_room,
     "clinical_appointment": book_clinical_appointment,
-    "meeting_room": book_meeting_room,
     "flight_booking": book_flight,
 }

@@ -1,12 +1,15 @@
 """LangGraph StateGraph assembly and runtime helpers for the interactive booking agent."""
 
+from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import HumanMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
+
+from agent.db import BookingDatabase, SqliteCheckpointSaver, get_database, use_database
 
 from agent.llm import GeminiAnalyzer, IntentAnalyzer
 from agent.nodes import (
@@ -57,19 +60,37 @@ def get_pending_interrupt(graph: Any, config: dict[str, Any]) -> dict[str, Any] 
 def build_graph(
     analyzer: IntentAnalyzer | None = None,
     checkpointer: BaseCheckpointSaver | None = None,
+    db: BookingDatabase | None = None,
+    db_path: str | Path | None = None,
 ):
-    """Compile and return the interactive booking & weather StateGraph with ToolNodes."""
+    """Compile and return the interactive booking & weather StateGraph with SQLite persistence."""
     active_analyzer = analyzer or GeminiAnalyzer()
-    active_checkpointer = checkpointer or InMemorySaver()
-    nodes = build_nodes(active_analyzer)
+    if db is not None:
+        active_db = db
+    elif isinstance(checkpointer, SqliteCheckpointSaver):
+        active_db = checkpointer.db
+    else:
+        active_db = get_database(db_path)
+
+    active_checkpointer = checkpointer or SqliteCheckpointSaver(db=active_db)
+    nodes = build_nodes(active_analyzer, db=active_db)
 
     workflow = StateGraph(AgentState)
     for name, fn in nodes.items():
         workflow.add_node(name, fn)
 
-    workflow.add_node("availability_tools", ToolNode(AVAILABILITY_TOOLS))
-    workflow.add_node("booking_tools", ToolNode(BOOKING_TOOLS))
-    workflow.add_node("utility_tools", ToolNode(UTILITY_TOOLS))
+    def _make_tool_node(tools: list[Any]):
+        node = ToolNode(tools)
+
+        def _invoke_with_db(state: AgentState, config: RunnableConfig) -> Any:
+            with use_database(active_db):
+                return node.invoke(state, config)
+
+        return _invoke_with_db
+
+    workflow.add_node("availability_tools", _make_tool_node(AVAILABILITY_TOOLS))
+    workflow.add_node("booking_tools", _make_tool_node(BOOKING_TOOLS))
+    workflow.add_node("utility_tools", _make_tool_node(UTILITY_TOOLS))
 
     workflow.add_edge(START, "understand_intent")
     workflow.add_conditional_edges(
